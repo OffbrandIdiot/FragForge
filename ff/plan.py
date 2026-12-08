@@ -37,7 +37,7 @@ def _clusters(kills):
             out.append([k])
     return out
 
-def build(moms, music, order="Auto", infos=None):
+def build(moms, music, order="Auto", infos=None, start_time=0.0):
     moms = [m for m in moms if m["on"] and m["kills"]]
     if not moms:
         raise ValueError("No kills selected")
@@ -66,8 +66,8 @@ def build(moms, music, order="Auto", infos=None):
 
     # skip a long intro if there is less footage than song
     need = sum(length(m) for m in moms)
-    cursor = 0
-    if drops and need < last_beat:
+    cursor = max(0, int(np.searchsorted(beats, start_time, side="left")))
+    if start_time <= 0 and drops and need < last_beat:
         cursor = max(0, min(drops[0] - 8 * per, last_beat - need))
 
     segs, queue, skipped = [], list(moms), 0
