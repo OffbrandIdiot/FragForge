@@ -1,4 +1,4 @@
-import os, sys, traceback
+import json, os, sys, traceback
 from pathlib import Path
 import cv2
 import numpy as np
@@ -202,6 +202,9 @@ class Main(QMainWindow):
         super().__init__()
         self.cfg = common.load_cfg()
         self.song, self.worker = None, None
+        self.output_dir = Path(self.cfg.get("output_dir")) if self.cfg.get("output_dir") else None
+        self.extend_state = None
+        self.extend_target = None
         self.scanned = {}      # clip path -> list of moments
         self.setWindowTitle("FragForge")
         self.setAcceptDrops(True)
@@ -214,6 +217,7 @@ class Main(QMainWindow):
         lay.addLayout(left, 3)
         top = QHBoxLayout()
         for text, fn in (("Choose song", self.pick_song), ("Add clips", self.pick_clips),
+                         ("Output folder", self.pick_output_folder), ("Extend edit", self.pick_extend),
                          ("Remove", self.remove), ("Killfeed setup", self.calibrate)):
             b = QPushButton(text)
             b.clicked.connect(fn)
@@ -326,6 +330,42 @@ class Main(QMainWindow):
     def pick_clips(self):
         f, _ = QFileDialog.getOpenFileNames(self, "Clips", "", "Video files (all formats) (*)")
         self.add_files(f)
+
+    def pick_output_folder(self):
+        start = str(self.output_dir or (Path(self.song).parent if self.song else Path.home()))
+        folder = QFileDialog.getExistingDirectory(self, "Choose output folder", start)
+        if folder:
+            self.output_dir = Path(folder)
+            self.cfg["output_dir"] = folder
+            common.save_cfg(self.cfg)
+            self.say(f"Output folder: {folder}")
+
+    def pick_extend(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a FragForge edit to extend", "",
+                                               "MP4 video (*.mp4)")
+        if not path:
+            return
+        sidecar = Path(path + ".fragforge.json")
+        try:
+            state = json.loads(sidecar.read_text(encoding="utf-8"))
+            if not state.get("song") or not Path(state["song"]).is_file():
+                raise ValueError("The original music file is missing.")
+            if not Path(path).is_file() or not state.get("last_end"):
+                raise ValueError("The edit or its saved extension point is missing.")
+        except Exception as e:
+            return self.say(f"Can't extend this file: {e}. It needs FragForge extension data from a previous render.")
+        self.extend_target = Path(path)
+        self.extend_state = state
+        self.song = state["song"]
+        self.song_label.setText("Song: " + Path(self.song).name + "  ·  extending " + Path(path).name)
+        saved = state.get("cfg", {})
+        self.ratio.setCurrentText(saved.get("ratio", self.ratio.currentText()))
+        self.order.setCurrentText(saved.get("order", self.order.currentText()))
+        self.intensity.setValue(int(saved.get("intensity", self.intensity.value())))
+        self.game.setChecked(bool(saved.get("game_audio", self.game.isChecked())))
+        self.voice.setChecked(bool(saved.get("remove_voice", self.voice.isChecked())))
+        self.track.setValue(int(saved.get("audio_track", self.track.value())))
+        self.say("Edit loaded. Add more clips, scan them, then click MAKE EDIT. Only the new section will be rendered.")
 
     def items(self):
         return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
@@ -461,12 +501,19 @@ class Main(QMainWindow):
         moms = self.selected_moments()
         if not moms:
             return self.say("No kills found. Open Killfeed setup and check you get a green box.")
-        out, _ = QFileDialog.getSaveFileName(self, "Save edit", str(Path(self.song).with_name("edit.mp4")),
-                                             "MP4 (*.mp4)")
-        if not out:
-            return
+        extending = bool(self.extend_state and self.extend_target)
+        if extending:
+            out = str(self.extend_target)
+            state = dict(self.extend_state)
+        else:
+            folder = self.output_dir or (Path(self.song).parent if self.song else Path.home())
+            folder.mkdir(parents=True, exist_ok=True)
+            out, _ = QFileDialog.getSaveFileName(self, "Save edit", str(folder / "edit.mp4"), "MP4 (*.mp4)")
+            if not out:
+                return
+            state = None
         inputs = {os.path.normcase(os.path.abspath(p)) for p in [self.song, *self.clips()]}
-        if os.path.normcase(os.path.abspath(out)) in inputs:
+        if not extending and os.path.normcase(os.path.abspath(out)) in inputs:
             return self.say("Pick a new file name - that one is one of your inputs.")
         song = self.song
 
@@ -474,13 +521,45 @@ class Main(QMainWindow):
             w.log.emit("Listening to the song...")
             mus = music.analyze(song)
             w.log.emit(f"{mus['bpm']:.0f} BPM, {len(mus['drops'])} drops found")
-            p = plan.build(moms, mus, cfg["order"])
+            start_time = float(state["last_end"]) if extending else 0.0
+            p = plan.build(moms, mus, cfg["order"], start_time=start_time)
             if p["skipped"]:
                 w.log.emit(f"Song ran out: {p['skipped']} moments left out")
-            render.render(p, song, out, cfg, w.progress.emit, w.log.emit, lambda: w.stop)
-            return out
+            if extending:
+                chunk = str(Path(out).with_name(Path(out).stem + ".fragforge_append.mp4"))
+                w.log.emit("Rendering only the new section...")
+                render.render(p, song, chunk, cfg, w.progress.emit, w.log.emit, lambda: w.stop)
+                w.log.emit("Appending new section to the existing edit...")
+                concat_list = Path(out + ".concat.txt")
+                combined = Path(out + ".combined.mp4")
+                try:
+                    def ffquote(value):
+                        return str(Path(value).resolve()).replace("\\", "/").replace("'", "'\\''")
+                    concat_list.write_text("ffconcat version 1.0\n" +
+                                           f"file '{ffquote(out)}'\nfile '{ffquote(chunk)}'\n",
+                                           encoding="utf-8")
+                    r = common.run([common.tool("ffmpeg"), "-y", "-v", "error", "-f", "concat",
+                                    "-safe", "0", "-i", str(concat_list), "-c", "copy",
+                                    "-movflags", "+faststart", str(combined)])
+                    if r.returncode:
+                        raise RuntimeError(r.stderr.decode(errors="ignore")[-700:])
+                    os.replace(combined, out)
+                finally:
+                    concat_list.unlink(missing_ok=True)
+                    Path(chunk).unlink(missing_ok=True)
+                    combined.unlink(missing_ok=True)
+            else:
+                render.render(p, song, out, cfg, w.progress.emit, w.log.emit, lambda: w.stop)
+            return {"out": out, "last_end": p["segments"][-1]["end"], "song": song, "cfg": cfg}
 
-        self.launch(job, lambda f: self.say(f"Done: {f}"))
+        def done(result):
+            metadata = {"song": result["song"], "last_end": result["last_end"], "cfg": result["cfg"]}
+            Path(result["out"] + ".fragforge.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            self.extend_state = None
+            self.extend_target = None
+            self.say(f"Done: {result['out']}")
+
+        self.launch(job, done)
 
     def closeEvent(self, e):
         if self.worker and self.worker.isRunning():
