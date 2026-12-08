@@ -264,12 +264,16 @@ class Main(QMainWindow):
         self.track.setRange(1, 8)
         self.track.setValue(self.cfg["audio_track"])
         self.track.setToolTip("If your recordings have game and mic on separate tracks, pick the game one")
+        self.extension_metadata = QCheckBox("Save extension metadata")
+        self.extension_metadata.setChecked(self.cfg.get("extension_metadata", True))
+        self.extension_metadata.setToolTip("Stores a small sidecar file so this edit can be extended later.")
         form.addRow("Ratio", self.ratio)
         form.addRow("Order", self.order)
         form.addRow("Effects", self.intensity)
         form.addRow(self.game)
         form.addRow(self.voice)
         form.addRow("Audio track", self.track)
+        form.addRow(self.extension_metadata)
         side.addLayout(form)
         side.addStretch(1)
         self.scan_btn = QPushButton("Find kills")
@@ -389,7 +393,8 @@ class Main(QMainWindow):
         self.cfg.update(ratio=self.ratio.currentText(), order=self.order.currentText(),
                         intensity=self.intensity.value(), game_audio=self.game.isChecked(),
                         remove_voice=self.voice.isChecked() and self.voice.isEnabled(),
-                        audio_track=self.track.value())
+                        audio_track=self.track.value(),
+                        extension_metadata=self.extension_metadata.isChecked())
         common.save_cfg(self.cfg)
         return dict(self.cfg)
 
@@ -554,7 +559,11 @@ class Main(QMainWindow):
 
         def done(result):
             metadata = {"song": result["song"], "last_end": result["last_end"], "cfg": result["cfg"]}
-            Path(result["out"] + ".fragforge.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            sidecar = Path(result["out"] + ".fragforge.json")
+            if result["cfg"].get("extension_metadata", True):
+                sidecar.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            else:
+                sidecar.unlink(missing_ok=True)
             self.extend_state = None
             self.extend_target = None
             self.say(f"Done: {result['out']}")
