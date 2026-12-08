@@ -1,4 +1,4 @@
-"""GPU renderer: NVDEC decode -> OpenGL shader effects -> NVENC encode."""
+"""GPU renderer: automatic FFmpeg hardware decode/encode with software fallbacks."""
 import queue, shutil, subprocess, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -148,7 +148,9 @@ class Source:
         self.nxt = self.q.get()
 
     def _pump(self):
-        for hw in (["-hwaccel", "cuda"], []):
+        # FFmpeg chooses the best hardware decoder available for this codec/GPU.
+        # If that path cannot decode the clip, retry with the original software path.
+        for hw in (["-hwaccel", "auto"], []):
             self.p = popen([tool("ffmpeg"), "-v", "error", *hw, "-ss", f"{self.start:.4f}", "-i", str(self.path),
                             "-an", "-vf", f"fps={self.fps:.5f},scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv",
                             "-frames:v", str(self.count), "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
@@ -220,11 +222,17 @@ class Rife:
         return cv2.imdecode(np.fromfile(self.files[i], np.uint8), cv2.IMREAD_COLOR)
 
 def encoder():
-    """NVENC if the GPU accepts it (takes BGRA directly), otherwise x264."""
-    r = run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1",
-             "-c:v", "h264_nvenc", "-f", "null", "-"])
-    if r.returncode == 0:
-        return "NVENC", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+    """Pick the first hardware H.264 encoder that actually works, else use x264."""
+    candidates = [
+        ("NVIDIA NVENC", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]),
+        ("AMD AMF", ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
+        ("Intel Quick Sync", ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "19"]),
+    ]
+    for name, args in candidates:
+        r = run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1",
+                 *args, "-frames:v", "1", "-f", "null", "-"])
+        if r.returncode == 0:
+            return name, args
     return "CPU (x264)", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
 
 class Effects:
