@@ -180,7 +180,7 @@ class Calibrate(QDialog):
     def load(self):
         t = self.slider.value() / 4
         self.clock.setText(f"{int(t // 60)}:{t % 60:05.2f}")
-        r = common.run([common.tool("ffmpeg"), "-v", "error", "-ss", str(t), "-i", self.path,
+        r = common.run([common.tool("ffmpeg"), "-v", "error", "-hwaccel", "auto", "-ss", str(t), "-i", self.path,
                         "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
         img = cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR) if r.stdout else None
         if img is not None:
