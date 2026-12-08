@@ -229,7 +229,7 @@ def encoder():
         ("Intel Quick Sync", ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "19"]),
     ]
     for name, args in candidates:
-        r = run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1",
+        r = run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1,format=bgra",
                  *args, "-frames:v", "1", "-f", "null", "-"])
         if r.returncode == 0:
             return name, args
@@ -343,7 +343,7 @@ def render(plan, music_path, out_path, cfg, progress=lambda f: None, log=lambda 
         audio.mix(plan, music_path, cfg, wav, log)
         gpu = GPU(w, h)
         enc_name, enc_args = encoder()
-        log(f"Effects on: {gpu.name} | encoder: {enc_name}")
+        log(f"Effects on: {gpu.name} | decoder: FFmpeg auto (GPU when supported) | encoder: {enc_name}")
         errlog = open(tmp / "enc.log", "wb")
         enc = popen([tool("ffmpeg"), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
                      "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-", "-i", str(wav), *enc_args,
