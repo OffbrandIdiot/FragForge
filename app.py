@@ -8,7 +8,6 @@ from PySide6.QtWidgets import *
 
 from ff import common, detect, music, plan, render, audio
 
-VIDEO_EXT = {".mp4", ".mov", ".mkv"}
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac"}
 
 STYLE = """
@@ -295,16 +294,29 @@ class Main(QMainWindow):
 
     def add_files(self, files):
         for f in files:
-            ext = Path(f).suffix.lower()
+            path = Path(f)
+            if not path.is_file():
+                continue
+            ext = path.suffix.lower()
             if ext in AUDIO_EXT:
                 self.song = f
-                self.song_label.setText("Song: " + Path(f).name)
-            elif ext in VIDEO_EXT and f not in self.clips():
-                it = QTreeWidgetItem([Path(f).name, "not scanned"])
-                it.setData(0, Qt.UserRole, f)
-                it.setFlags((it.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsDropEnabled)
-                it.setCheckState(0, Qt.Checked)
-                self.tree.addTopLevelItem(it)
+                self.song_label.setText("Song: " + path.name)
+                continue
+            if f in self.clips():
+                continue
+            # Detect video by its actual streams, not its filename extension.
+            # This lets FFmpeg-supported containers/codecs work without keeping
+            # an ever-growing list of extensions in the UI.
+            try:
+                common.probe(f)
+            except Exception as e:
+                self.say(f"Skipped {path.name}: not a readable video ({e})")
+                continue
+            it = QTreeWidgetItem([path.name, "not scanned"])
+            it.setData(0, Qt.UserRole, f)
+            it.setFlags((it.flags() | Qt.ItemIsUserCheckable) & ~Qt.ItemIsDropEnabled)
+            it.setCheckState(0, Qt.Checked)
+            self.tree.addTopLevelItem(it)
 
     def pick_song(self):
         f, _ = QFileDialog.getOpenFileName(self, "Song", "", "Audio (*.mp3 *.wav *.flac *.m4a *.ogg *.aac)")
@@ -312,7 +324,7 @@ class Main(QMainWindow):
             self.add_files([f])
 
     def pick_clips(self):
-        f, _ = QFileDialog.getOpenFileNames(self, "Clips", "", "Video (*.mp4 *.mov *.mkv)")
+        f, _ = QFileDialog.getOpenFileNames(self, "Clips", "", "Video files (all formats) (*)")
         self.add_files(f)
 
     def items(self):
