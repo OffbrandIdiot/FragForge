@@ -20,6 +20,7 @@ Notes carried over from the design chat. The code in this repo is the source of 
 - `ff/music.py` beats and drops (numpy only)
 - `ff/plan.py` puts kills on beats; one short shot per kill cluster; applies the kill offset and slow-mo speeds
 - `ff/styles.py` effect/transition lists, presets (Balanced, High energy, Calm cinematic, Glitch, Clean, Chaos), `normalize`; the look is one dict (`cfg["fx"]`)
+- `ff/demo.py` Demo mode logic: built-in clip `assets/demo.mp4` -> scan -> plan -> render, generated 128 BPM test beat, saved-demo folder
 - `ff/advanced.py` Advanced dialog: checkbox cards with looping previews drawn by the real shader (`render.Previewer`)
 - `ff/render.py` OpenGL (moderngl) shader effects, FFmpeg decode/encode, optional RIFE frames
 - `ff/audio.py` music + game audio; voice removal = mix minus DeepFilterNet speech estimate
@@ -54,3 +55,8 @@ Notes carried over from the design chat. The code in this repo is the source of 
 - Kill offset (default +0.20 s) shifts the whole kill moment later than detected: slow-mo, effects and the gunshot slice all use `kill["src"]`. Negative = earlier.
 - New shader uniforms need a matching entry in `Effects.at` (every key it returns must exist in FRAG or be skipped).
 - Never call `Main.settings()` from test scripts without pointing LOCALAPPDATA elsewhere: it overwrites the owner's settings.json.
+
+## Demo mode
+- Separate "Demo" tab (`DemoTab` in app.py). Style, effects, delay, ratio and game sound are shared with the Edit tab (Edit's widgets are the source of truth; the tab re-reads them on every tab switch).
+- `assets/demo.mp4`: 22 s excerpt (1080p150, x264 crf 26, 25 MB, game-audio track only) of a Dust II clip with 3 kills at 6.7 s, 8.0 s, 14.7 s. build.bat copies `assets` next to the exe. To swap it, keep it short and re-check that detect finds its kills.
+- A single pass is only ~3 s of edit, so "Repeat clip" defaults to 4. Saved to <output folder>\Demos, else Videos\FragForge Demos, else %LOCALAPPDATA%\FragForge\Demos (Videos can be a broken redirect, so folders are really tried).

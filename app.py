@@ -1,11 +1,11 @@
 import json, os, sys, traceback
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal, QSize
-from PySide6.QtGui import QIcon
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import *
 
-from ff import common, detect, music, plan, render, audio, styles
-from ff.advanced import Advanced
+from ff import common, demo, detect, music, plan, render, audio, styles
+from ff.advanced import Advanced, sample_image
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac"}
 
@@ -21,6 +21,9 @@ QTreeWidget::item { padding:3px; } QTreeWidget::item:selected { background:#3a2a
 QHeaderView::section { background:#232530; border:0; padding:5px; }
 QProgressBar { border:1px solid #333643; border-radius:5px; text-align:center; }
 QProgressBar::chunk { background:#ff7a1a; }
+QTabBar::tab { background:#1d1f27; border:1px solid #333643; padding:8px 22px; margin-right:2px; }
+QTabBar::tab:selected { background:#272935; border-bottom:2px solid #ff7a1a; }
+QListWidget { background:#1d1f27; border:1px solid #333643; border-radius:5px; }
 """
 
 class Worker(QThread):
@@ -53,6 +56,238 @@ class ClipTree(QTreeWidget):
     def dropEvent(self, e):
         e.ignore() if e.mimeData().hasUrls() else super().dropEvent(e)
 
+class DemoTab(QWidget):
+    """A separate section: the built-in clip goes through the whole pipeline and is saved to disk, so styles,
+    the kill delay and different songs can be tried without touching your own clips."""
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.song = None                 # None = the built-in test beat
+        self.pictured = False
+        root = QHBoxLayout(self)
+
+        left = QVBoxLayout()
+        root.addLayout(left, 3)
+        intro = QLabel("Try styles, effects, the kill delay and different songs on a built-in 22 s clip "
+                       "(3 kills). Your own clips are never touched. Style, effects, delay, ratio and "
+                       "game sound are shared with the Edit tab, so what you settle on here carries over.")
+        intro.setWordWrap(True)
+        left.addWidget(intro)
+        self.still = QLabel()
+        self.still.setFixedSize(480, 270)
+        self.still.setAlignment(Qt.AlignCenter)
+        self.still.setStyleSheet("background:#0e0f13; border-radius:6px;")
+        left.addWidget(self.still, 0, Qt.AlignLeft)
+        self.info = QLabel()
+        left.addWidget(self.info)
+        left.addWidget(QLabel("Saved demos (double-click to play)"))
+        self.saved = QListWidget()
+        self.saved.itemDoubleClicked.connect(self.play)
+        left.addWidget(self.saved, 1)
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setFixedHeight(100)
+        left.addWidget(self.log)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        left.addWidget(self.bar)
+
+        side = QVBoxLayout()
+        root.addLayout(side, 1)
+        form = QFormLayout()
+        self.song_label = QLabel()
+        self.song_label.setWordWrap(True)
+        row = QHBoxLayout()
+        pick = QPushButton("Choose song...")
+        pick.clicked.connect(self.pick_song)
+        beat = QPushButton("Test beat")
+        beat.setToolTip("Use the built-in generated 128 BPM track")
+        beat.clicked.connect(lambda: self.set_song(None))
+        row.addWidget(pick)
+        row.addWidget(beat)
+        self.start = QDoubleSpinBox()
+        self.start.setRange(0, 900)
+        self.start.setDecimals(1)
+        self.start.setSuffix(" s")
+        self.start.setSpecialValueText("Auto (first drop)")
+        self.start.setToolTip("Where in the song the demo begins. Auto starts a few beats before the first drop.")
+        self.repeat = QSpinBox()
+        self.repeat.setRange(1, 8)
+        self.repeat.setValue(4)
+        self.repeat.setToolTip("The clip has only 3 kills; repeat it to get a longer demo")
+        self.style = QComboBox()
+        self.style.addItems(list(styles.PRESETS) + ["Custom"])
+        self.style.activated.connect(self.on_style)
+        self.intensity = QSlider(Qt.Horizontal)
+        self.intensity.setRange(0, 100)
+        self.intensity.valueChanged.connect(self.on_intensity)
+        self.delay = QDoubleSpinBox()
+        self.delay.setRange(-0.5, 1.0)
+        self.delay.setSingleStep(0.05)
+        self.delay.setDecimals(2)
+        self.delay.setSuffix(" s")
+        self.delay.setToolTip("Moves the slow-mo, effects and gunshot later than the detected kill time")
+        self.delay.valueChanged.connect(self.on_delay)
+        self.ratio = QComboBox()
+        self.ratio.addItems(render.SIZES)
+        self.ratio.currentTextChanged.connect(lambda t: main.ratio.setCurrentText(t))
+        self.game = QCheckBox("Keep game sound")
+        self.game.toggled.connect(lambda on: main.game.setChecked(on))
+        adv = QPushButton("Advanced...")
+        adv.clicked.connect(self.open_advanced)
+        self.adv = adv
+        form.addRow("Song", self.song_label)
+        form.addRow(row)
+        form.addRow("Start song at", self.start)
+        form.addRow("Repeat clip", self.repeat)
+        form.addRow("Style", self.style)
+        form.addRow("Effects", self.intensity)
+        form.addRow("Kill delay", self.delay)
+        form.addRow("Ratio", self.ratio)
+        form.addRow(self.game)
+        form.addRow(adv)
+        side.addLayout(form)
+        self.folder = QLabel()
+        self.folder.setWordWrap(True)
+        side.addWidget(self.folder)
+        side.addStretch(1)
+        self.go = QPushButton("MAKE DEMO")
+        self.go.setObjectName("go")
+        self.go.clicked.connect(self.run)
+        self.cancel = QPushButton("Cancel")
+        self.cancel.setEnabled(False)
+        self.cancel.clicked.connect(lambda: main.worker and setattr(main.worker, "stop", True))
+        opener = QPushButton("Open demo folder")
+        opener.clicked.connect(lambda: self.open_path(demo.demo_folder(main.output_dir)))
+        for b in (opener, self.go, self.cancel):
+            side.addWidget(b)
+        if not demo.available():
+            self.go.setEnabled(False)
+            self.say("The built-in demo clip is missing (assets/demo.mp4). Run build.bat again.")
+        self.set_song(None)
+        self.refresh()
+
+    # ---- state shared with the Edit tab
+    def refresh(self):
+        m = self.main
+        for w, fn in ((self.style, lambda: self.style.setCurrentText(m.style.currentText())),
+                      (self.intensity, lambda: self.intensity.setValue(m.intensity.value())),
+                      (self.delay, lambda: self.delay.setValue(m.fx["kill_offset"])),
+                      (self.ratio, lambda: self.ratio.setCurrentText(m.ratio.currentText())),
+                      (self.game, lambda: self.game.setChecked(m.game.isChecked()))):
+            w.blockSignals(True)
+            fn()
+            w.blockSignals(False)
+        self.folder.setText("Saved to: " + str(demo.demo_folder(m.output_dir)))
+        self.refresh_saved()
+
+    def on_style(self, _):
+        name = self.style.currentText()
+        if name in styles.PRESETS:
+            self.main.style.setCurrentText(name)
+            self.main.pick_style(0)
+        self.refresh()
+
+    def on_intensity(self, v):
+        self.main.intensity.setValue(v)     # the Edit tab updates its own style label
+        self.style.blockSignals(True)
+        self.style.setCurrentText(self.main.style.currentText())
+        self.style.blockSignals(False)
+
+    def on_delay(self, v):
+        self.main.fx = dict(self.main.fx, kill_offset=float(v))
+        self.main.refresh_style()
+        self.style.blockSignals(True)
+        self.style.setCurrentText(self.main.style.currentText())
+        self.style.blockSignals(False)
+
+    def open_advanced(self):
+        self.main.open_advanced(demo.CLIP if demo.available() else None)
+        self.refresh()
+
+    # ---- song
+    def set_song(self, f):
+        self.song = f
+        self.song_label.setText(Path(f).name if f else "Built-in test beat (128 BPM)")
+
+    def pick_song(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Song for the demo", "",
+                                           "Audio or MP4 (*.mp3 *.wav *.flac *.m4a *.ogg *.aac *.mp4)")
+        if f:
+            self.set_song(f)
+
+    # ---- display
+    def showEvent(self, e):
+        super().showEvent(e)
+        if not self.pictured and demo.available():
+            self.pictured = True
+            img = sample_image(demo.CLIP)
+            rgb = img[:, :, ::-1].copy()
+            q = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.shape[1] * 3, QImage.Format_RGB888)
+            self.still.setPixmap(QPixmap.fromImage(q).scaled(480, 270, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            try:
+                info = common.probe(str(demo.CLIP))
+                self.info.setText(f"Built-in clip: {info['w']}x{info['h']} at {info['fps']:.0f} FPS, "
+                                  f"{info['duration']:.0f} s")
+            except Exception:
+                pass
+
+    def say(self, s):
+        self.log.appendPlainText(s)
+
+    def refresh_saved(self):
+        self.saved.clear()
+        folder = demo.demo_folder(self.main.output_dir)
+        for f in sorted(folder.glob("demo_*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)[:50]:
+            it = QListWidgetItem(f.name)
+            it.setData(Qt.UserRole, str(f))
+            self.saved.addItem(it)
+
+    def open_path(self, p):
+        if hasattr(os, "startfile"):
+            os.startfile(str(p))
+        else:
+            self.say(f"Open this yourself: {p}")
+
+    def play(self, it):
+        self.open_path(it.data(Qt.UserRole))
+
+    # ---- run
+    def run(self):
+        m = self.main
+        cfg = m.settings()
+        song, start, repeat = self.song, self.start.value(), self.repeat.value()
+        folder = demo.demo_folder(m.output_dir)
+        label = Path(song).stem if song else "testbeat"
+        out = str(folder / demo.demo_name(self.style.currentText(), label, cfg["fx"]["kill_offset"]))
+
+        def job(w):
+            return demo.run(cfg, song or demo.test_beat(), out, start, repeat,
+                            w.progress.emit, w.log.emit, lambda: w.stop)
+
+        w = m.worker = Worker(job)
+        m.busy(True)
+        self.go.setEnabled(False)
+        self.adv.setEnabled(False)
+        self.cancel.setEnabled(True)
+        self.bar.setValue(0)
+
+        def finish():
+            m.busy(False)
+            self.go.setEnabled(demo.available())
+            self.adv.setEnabled(True)
+            self.cancel.setEnabled(False)
+
+        def done(r):
+            finish()
+            self.say(f"Saved: {r['out']}  ({r['length']:.1f} s)")
+            self.refresh_saved()
+
+        w.progress.connect(lambda f: self.bar.setValue(int(f * 1000)))
+        w.log.connect(self.say)
+        w.failed.connect(lambda msg: (finish(), self.say("Stopped: " + msg)))
+        w.done.connect(done)
+        w.start()
+
 class Main(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -66,7 +301,9 @@ class Main(QMainWindow):
         self.setAcceptDrops(True)
         self.resize(1100, 720)
         root = QWidget()
-        self.setCentralWidget(root)
+        self.tabs = QTabWidget()
+        self.setCentralWidget(self.tabs)
+        self.tabs.addTab(root, "Edit")
         lay = QHBoxLayout(root)
 
         left = QVBoxLayout()
@@ -113,7 +350,7 @@ class Main(QMainWindow):
         self.style.addItems(list(styles.PRESETS) + ["Custom"])
         self.style.setToolTip("Ready-made looks. Use Advanced to tweak effects, transitions and timing.")
         self.advanced = QPushButton("Advanced...")
-        self.advanced.clicked.connect(self.open_advanced)
+        self.advanced.clicked.connect(lambda: self.open_advanced())
         self.refresh_style()
         self.style.activated.connect(self.pick_style)
         self.intensity.valueChanged.connect(lambda _: self.refresh_style())
@@ -155,6 +392,9 @@ class Main(QMainWindow):
             side.addWidget(b)
         if not common.tool("ffmpeg"):
             self.say("FFmpeg is missing from the bin folder. Run build.bat again.")
+        self.demo = DemoTab(self)
+        self.tabs.addTab(self.demo, "Demo")
+        self.tabs.currentChanged.connect(lambda _: self.demo.refresh())
 
     # ---- files
     def say(self, s):
@@ -165,6 +405,7 @@ class Main(QMainWindow):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
+        self.tabs.setCurrentIndex(0)      # dropped files belong to the Edit tab
         self.add_files([u.toLocalFile() for u in e.mimeData().urls()])
 
     def add_files(self, files):
@@ -275,9 +516,9 @@ class Main(QMainWindow):
             self.intensity.setValue(styles.PRESETS[name]["intensity"])
         self.refresh_style()
 
-    def open_advanced(self):
+    def open_advanced(self, clip=None):
         clips = self.clips()
-        dlg = Advanced(self, self.fx, self.intensity.value(), clips[0] if clips else None)
+        dlg = Advanced(self, self.fx, self.intensity.value(), clip or (clips[0] if clips else None))
         if dlg.exec():
             self.fx = dlg.values()
             self.intensity.setValue(dlg.intensity)

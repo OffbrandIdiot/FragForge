@@ -42,6 +42,7 @@ echo [5/5] Packaging...
 _build\venv\Scripts\python.exe make_icon.py || goto :fail
 _build\venv\Scripts\pyinstaller.exe --noconfirm --clean --windowed --name FragForge --icon icon.ico --add-data "icon.ico;." --collect-all moderngl --collect-all glcontext --workpath _build\work app.py || goto :fail
 xcopy /e /i /y bin_cache dist\FragForge\bin >nul || goto :fail
+xcopy /e /i /y assets dist\FragForge\assets >nul || goto :fail
 
 echo.
 echo DONE. Your app is dist\FragForge\FragForge.exe  (keep the whole FragForge folder together)

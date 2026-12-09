@@ -1,5 +1,6 @@
 """Advanced style settings: tick effects and transitions, each with a live preview from the real shader."""
 import subprocess, time
+from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
@@ -7,7 +8,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFrame,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                                QSlider, QSpinBox, QVBoxLayout, QWidget)
-from . import render, styles
+from . import demo, render, styles
 from .common import popen, tool
 
 PREVIEW = (192, 108)
@@ -17,7 +18,8 @@ def sample_image(clip=None):
     """A frame from the user's clip when there is one, else a made-up scene."""
     if clip:
         try:
-            p = popen([tool("ffmpeg"), "-v", "error", "-ss", "20", "-i", str(clip), "-frames:v", "1",
+            at = "7" if Path(clip) == demo.CLIP else "20"      # the demo clip's first kill is at 6.7 s
+            p = popen([tool("ffmpeg"), "-v", "error", "-ss", at, "-i", str(clip), "-frames:v", "1",
                        "-vf", "scale=640:360", "-f", "image2pipe", "-vcodec", "png", "-"],
                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             data, _ = p.communicate(timeout=30)
