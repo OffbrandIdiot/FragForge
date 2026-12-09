@@ -1,6 +1,7 @@
 import json, os, subprocess, sys
 from pathlib import Path
 import numpy as np
+from . import styles
 
 FROZEN = getattr(sys, "frozen", False)
 ROOT = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent.parent
@@ -11,6 +12,7 @@ NOWIN = 0x08000000 if os.name == "nt" else 0
 DEFAULTS = {
     "ratio": "16:9", "order": "Auto", "intensity": 80,
     "game_audio": True, "remove_voice": False, "audio_track": 1,
+    "style": styles.DEFAULT_STYLE, "fx": styles.PRESETS[styles.DEFAULT_STYLE]["fx"],
 }
 
 def load_cfg():
@@ -54,10 +56,16 @@ def probe(path):
         return float(a) / float(b or 1) if float(b or 1) else 0.0
     fps = rate(v.get("avg_frame_rate")) or rate(v.get("r_frame_rate")) or 60.0
     return {
-        "w": int(v["width"]), "h": int(v["height"]), "fps": fps,
+        "w": int(v["width"]), "h": int(v["height"]), "fps": fps, "codec": v.get("codec_name", ""),
         "duration": float(j["format"].get("duration", 0)),
         "audio_tracks": sum(s.get("codec_type") == "audio" for s in j["streams"]),
     }
+
+def prefer_hw_decode(info):
+    """Hardware decode has ~1 s start-up cost per FFmpeg launch and, for 1080p H.264, a fast CPU
+    decodes faster than NVDEC (measured on a Ryzen 7 5800XT + RTX 3090: ~1.8x for scanning).
+    Use the GPU for what a CPU struggles with: HEVC/AV1/VP9 and anything above 1440p."""
+    return info.get("codec", "h264") != "h264" or info["w"] * info["h"] > 2560 * 1440
 
 def read_audio(path, rate, channels=1, start=0.0, dur=None, track=1):
     """float32 array (n, channels); empty if there is no such audio track."""

@@ -18,7 +18,9 @@ Notes carried over from the design chat. The code in this repo is the source of 
 - `app.py` UI
 - `ff/detect.py` finds your kills: kill cards above the team icon at the bottom middle
 - `ff/music.py` beats and drops (numpy only)
-- `ff/plan.py` puts kills on beats; one short shot per kill cluster
+- `ff/plan.py` puts kills on beats; one short shot per kill cluster; applies the kill offset and slow-mo speeds
+- `ff/styles.py` effect/transition lists, presets (Balanced, High energy, Calm cinematic, Glitch, Clean, Chaos), `normalize`; the look is one dict (`cfg["fx"]`)
+- `ff/advanced.py` Advanced dialog: checkbox cards with looping previews drawn by the real shader (`render.Previewer`)
 - `ff/render.py` OpenGL (moderngl) shader effects, FFmpeg decode/encode, optional RIFE frames
 - `ff/audio.py` music + game audio; voice removal = mix minus DeepFilterNet speech estimate
 - `build.bat` downloads uv/Python, FFmpeg, rife-ncnn-vulkan, deep-filter, then runs PyInstaller
@@ -37,3 +39,18 @@ Notes carried over from the design chat. The code in this repo is the source of 
 - "Extend edit", output folder, any-format input and AMD/Intel encoders were added outside
   that chat and have not been reviewed or tested in it.
 - Not done: reading headshot / wallbang / noscope icons to rank kills.
+
+## Performance facts (measured on the owner's PC: Ryzen 7 5800XT + RTX 3090, 1080p H.264 at 150 fps)
+- NVDEC is *slower* than CPU decode here (scan 22 s vs 12 s per 4x30 s; ~1 s start-up per FFmpeg launch).
+  `prefer_hw_decode` (common.py) uses the GPU only for non-H.264 or above 1440p; both paths fall back to each other.
+- Render path: shader draws RGB, a second GPU pass converts to NV12 (BT.709) so only 1.5 B/px is read back and
+  NVENC takes it natively. The next shot's decoder is opened while the current one renders.
+- Probe each file once per render (ffprobe on these 800 MB clips costs ~0.5 s).
+- RIFE already runs on the 3090 (device 0; the software D3D12 device is ~2.7x slower). Output is JPEG, decoded ahead on threads.
+- Benchmarked 8 clips / 30 s edit: 53 s -> 23 s (45 -> 87 fps). Scan ~24 s -> 11-16 s per 2-minute clip.
+- Still CPU: kill detection maths (OpenCV), music analysis, voice removal (deep-filter), PNG input frames for RIFE.
+
+## Style settings
+- Kill offset (default +0.20 s) shifts the whole kill moment later than detected: slow-mo, effects and the gunshot slice all use `kill["src"]`. Negative = earlier.
+- New shader uniforms need a matching entry in `Effects.at` (every key it returns must exist in FRAG or be skipped).
+- Never call `Main.settings()` from test scripts without pointing LOCALAPPDATA elsewhere: it overwrites the owner's settings.json.

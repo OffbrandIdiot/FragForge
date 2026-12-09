@@ -7,7 +7,7 @@ import base64, hashlib, json, os, subprocess
 from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
-from .common import DATA, tool, popen, probe, read_audio, read_exact
+from .common import prefer_hw_decode, DATA, tool, popen, probe, read_audio, read_exact
 
 VERSION = 7
 SCAN_THREADS = 4
@@ -198,19 +198,23 @@ def scan(path, cfg, progress=lambda f: None, cancel=lambda: False):
         return out
 
     with ThreadPoolExecutor(parts) as ex:
-        chunks = list(ex.map(lambda i: chunk(i, True), range(parts)))
+        chunks = list(ex.map(lambda i: chunk(i, prefer_hw_decode(info)), range(parts)))
     if not all(chunks[:1]):
         raise ValueError("FFmpeg could not decode this clip")
 
     frames = [fr for c in chunks for fr in c]
-    kills = []
-    for i, n in enumerate(find_kills([f for _, f in frames])):
+    def finish(i, n):
+        """Thumbnail + exact timing for one kill (independent of the others)."""
         if cancel():
             raise InterruptedError
         t = frames[n][0]
         png = str(thumbs / f"{i}.png")
         _thumbnail(path, info, t, png)
-        kills.append({"t": round(_snap_to_shot(path, _refine(path, info, t), cfg["audio_track"]), 3), "png": png})
+        return {"t": round(_snap_to_shot(path, _refine(path, info, t), cfg["audio_track"]), 3), "png": png}
+
+    found = find_kills([f for _, f in frames])
+    with ThreadPoolExecutor(max(1, min(SCAN_THREADS, len(found)))) as ex:
+        kills = list(ex.map(lambda a: finish(*a), enumerate(found)))
     cache.write_text(json.dumps(kills))
     progress(1.0)
     return kills

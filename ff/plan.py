@@ -2,30 +2,38 @@
 import numpy as np
 from .common import probe
 from .detect import score
+from . import styles
 
-SLOW_PRE = (0.16, 0.08)    # (output seconds, source seconds) before the shot: 0.5x
-SLOW_POST = (0.30, 0.11)   # between kills of one spray
-TAIL_SPEED = 0.4           # slow-mo from the last kill until the cut
-LEAD_SPEED = 1.6           # fast run-in
+PRE_LEN = 0.16             # output seconds of slow-mo leading into a kill
+POST_LEN = 0.30            # output seconds of slow-mo between kills of one spray
 SPLIT = 1.0                # kills further apart than this get separate shots
 
-def _anchors(kill_src, kill_out, start_out, end_out, dur):
+def speeds(fx):
+    """-> (pre, post, tail, lead) playback speeds. Classic look at slow_amount 100:
+    0.5x into a kill, 0.37x between kills, 0.4x after the last, 1.6x run-in."""
+    s = fx["slow_amount"] / 100.0 if fx["slowmo"] else 0.0
+    slow = lambda base: max(0.1, 1.0 - (1.0 - base) * s)
+    return (slow(0.5), slow(0.11 / 0.30), slow(0.4) if fx["tail_slow"] else 1.0,
+            1.6 if fx["fast_lead"] else 1.0)
+
+def _anchors(kill_src, kill_out, start_out, end_out, dur, sp=None):
     """Piecewise-linear map output time -> source time."""
+    pre_v, post_v, tail_v, lead_v = sp or speeds(styles.BALANCED)
     lead = kill_out[0] - start_out
-    pre_o = min(SLOW_PRE[0], lead * 0.5)
-    pre_s = pre_o * SLOW_PRE[1] / SLOW_PRE[0]
-    pts = [(start_out, max(0.0, kill_src[0] - pre_s - (lead - pre_o) * LEAD_SPEED))]
+    pre_o = min(PRE_LEN, lead * 0.5)
+    pre_s = pre_o * pre_v
+    pts = [(start_out, max(0.0, kill_src[0] - pre_s - (lead - pre_o) * lead_v))]
     for i, (s, o) in enumerate(zip(kill_src, kill_out)):
         prev_o, prev_s = pts[-1]
-        a_o = min(SLOW_PRE[0], (o - prev_o) * 0.5)
-        a_s = min(a_o * SLOW_PRE[1] / SLOW_PRE[0], max(s - prev_s, 0))
+        a_o = min(PRE_LEN, (o - prev_o) * 0.5)
+        a_s = min(a_o * pre_v, max(s - prev_s, 0))
         pts += [(o - a_o, max(prev_s, s - a_s)), (o, s)]
         if i + 1 < len(kill_out):
-            b_o = min(SLOW_POST[0], (kill_out[i + 1] - o) * 0.6)
-            b_s = min(b_o * SLOW_POST[1] / SLOW_POST[0], (kill_src[i + 1] - s) * 0.6)
+            b_o = min(POST_LEN, (kill_out[i + 1] - o) * 0.6)
+            b_s = min(b_o * post_v, (kill_src[i + 1] - s) * 0.6)
             pts.append((o + b_o, s + b_s))
     last_o, last_s = pts[-1]
-    pts.append((end_out, max(last_s, min(dur, last_s + (end_out - last_o) * TAIL_SPEED))))
+    pts.append((end_out, max(last_s, min(dur, last_s + (end_out - last_o) * tail_v))))
     return pts
 
 def _clusters(kills):
@@ -37,7 +45,9 @@ def _clusters(kills):
             out.append([k])
     return out
 
-def build(moms, music, order="Auto", infos=None, start_time=0.0):
+def build(moms, music, order="Auto", infos=None, start_time=0.0, fx=None):
+    fx = styles.normalize(fx)
+    sp = speeds(fx)
     moms = [m for m in moms if m["on"] and m["kills"]]
     if not moms:
         raise ValueError("No kills selected")
@@ -100,15 +110,17 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0):
             if kb[-1] >= last_beat:
                 break
             ko = [float(beats[b]) for b in kb]
+            dur = infos[m["path"]]["duration"] - 0.02
+            # the kill moment (slow-mo, effects, gunshot slice) happens kill_offset after the detected time
+            ks = [min(dur, max(0.0, k["t"] + fx["kill_offset"])) for k in c]
             start_o, end_o = float(beats[cursor]), min(float(beats[end]), music["duration"])
             segs.append({
                 "path": m["path"], "start": start_o, "end": end_o,
                 "hit_in": impact(cursor), "hit_out": impact(end),   # strength of each transition
-                "kills": [{"out": o, "src": k["t"], "drop": b in drops,
+                "kills": [{"out": o, "src": s, "drop": b in drops,
                            "impact": impact(b)}
-                          for o, b, k in zip(ko, kb, c)],
-                "anchors": _anchors([k["t"] for k in c], ko, start_o, end_o,
-                                    infos[m["path"]]["duration"] - 0.02),
+                          for o, b, s in zip(ko, kb, ks)],
+                "anchors": _anchors(ks, ko, start_o, end_o, dur, sp),
             })
             cursor = end
     if not segs:

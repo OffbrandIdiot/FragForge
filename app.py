@@ -4,7 +4,8 @@ from PySide6.QtCore import Qt, QThread, Signal, QSize
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import *
 
-from ff import common, detect, music, plan, render, audio
+from ff import common, detect, music, plan, render, audio, styles
+from ff.advanced import Advanced
 
 AUDIO_EXT = {".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac"}
 
@@ -107,6 +108,15 @@ class Main(QMainWindow):
         self.intensity = QSlider(Qt.Horizontal)
         self.intensity.setRange(0, 100)
         self.intensity.setValue(self.cfg["intensity"])
+        self.fx = styles.normalize(self.cfg.get("fx"))
+        self.style = QComboBox()
+        self.style.addItems(list(styles.PRESETS) + ["Custom"])
+        self.style.setToolTip("Ready-made looks. Use Advanced to tweak effects, transitions and timing.")
+        self.advanced = QPushButton("Advanced...")
+        self.advanced.clicked.connect(self.open_advanced)
+        self.refresh_style()
+        self.style.activated.connect(self.pick_style)
+        self.intensity.valueChanged.connect(lambda _: self.refresh_style())
         self.game = QCheckBox("Keep game sound")
         self.game.setChecked(self.cfg["game_audio"])
         self.voice = QCheckBox("Remove voices")
@@ -124,7 +134,9 @@ class Main(QMainWindow):
         self.extension_metadata.setToolTip("Stores a small sidecar file so this edit can be extended later.")
         form.addRow("Ratio", self.ratio)
         form.addRow("Order", self.order)
+        form.addRow("Style", self.style)
         form.addRow("Effects", self.intensity)
+        form.addRow(self.advanced)
         form.addRow(self.game)
         form.addRow(self.voice)
         form.addRow("Audio track", self.track)
@@ -249,8 +261,31 @@ class Main(QMainWindow):
             star = it.text(2) != "★"
             it.setText(2, "★" if star else "☆")
 
+    def refresh_style(self):
+        """Show which preset the current settings equal ('Custom' if none)."""
+        name = styles.matching_preset(self.intensity.value(), self.fx)
+        self.style.blockSignals(True)
+        self.style.setCurrentText(name)
+        self.style.blockSignals(False)
+
+    def pick_style(self, _):
+        name = self.style.currentText()
+        if name in styles.PRESETS:
+            self.fx = styles.normalize(styles.PRESETS[name]["fx"])
+            self.intensity.setValue(styles.PRESETS[name]["intensity"])
+        self.refresh_style()
+
+    def open_advanced(self):
+        clips = self.clips()
+        dlg = Advanced(self, self.fx, self.intensity.value(), clips[0] if clips else None)
+        if dlg.exec():
+            self.fx = dlg.values()
+            self.intensity.setValue(dlg.intensity)
+            self.refresh_style()
+
     def settings(self):
         self.cfg.update(ratio=self.ratio.currentText(), order=self.order.currentText(),
+                        style=self.style.currentText(), fx=self.fx,
                         intensity=self.intensity.value(), game_audio=self.game.isChecked(),
                         remove_voice=self.voice.isChecked() and self.voice.isEnabled(),
                         audio_track=self.track.value(),
@@ -263,6 +298,7 @@ class Main(QMainWindow):
         for w in (self.go, self.scan_btn, self.tree):
             w.setEnabled(not on)
         self.cancel.setEnabled(on)
+        self.advanced.setEnabled(not on)
 
     def launch(self, fn, done):
         self.busy(True)
@@ -368,7 +404,7 @@ class Main(QMainWindow):
             mus = music.analyze(song)
             w.log.emit(f"{mus['bpm']:.0f} BPM, {len(mus['drops'])} drops found")
             start_time = float(state["last_end"]) if extending else 0.0
-            p = plan.build(moms, mus, cfg["order"], start_time=start_time)
+            p = plan.build(moms, mus, cfg["order"], start_time=start_time, fx=cfg["fx"])
             if extending:
                 chunk = str(Path(out).with_name(Path(out).stem + ".fragforge_append.mp4"))
                 w.log.emit("Rendering only the new section...")
