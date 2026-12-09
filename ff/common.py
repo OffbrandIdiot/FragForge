@@ -9,11 +9,6 @@ DATA.mkdir(parents=True, exist_ok=True)
 NOWIN = 0x08000000 if os.name == "nt" else 0
 
 DEFAULTS = {
-    # killfeed search area as fractions of the video frame: x, y, w, h
-    "roi": [0.62, 0.045, 0.38, 0.28],
-    "color": [180, 30, 30],   # RGB of the red outline around your kills
-    "tolerance": 50,
-    "scan_fps": 4,
     "ratio": "16:9", "order": "Auto", "intensity": 80,
     "game_audio": True, "remove_voice": False, "audio_track": 1,
 }

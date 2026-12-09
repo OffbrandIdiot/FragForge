@@ -1,9 +1,7 @@
 import json, os, sys, traceback
 from pathlib import Path
-import cv2
-import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal, QRect, QSize
-from PySide6.QtGui import QImage, QPixmap, QPainter, QPen, QColor, QIcon
+from PySide6.QtCore import Qt, QThread, Signal, QSize
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import *
 
 from ff import common, detect, music, plan, render, audio
@@ -24,11 +22,6 @@ QProgressBar { border:1px solid #333643; border-radius:5px; text-align:center; }
 QProgressBar::chunk { background:#ff7a1a; }
 """
 
-def pixmap(bgr):
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    h, w = rgb.shape[:2]
-    return QPixmap.fromImage(QImage(rgb.data, w, h, w * 3, QImage.Format_RGB888).copy())
-
 class Worker(QThread):
     progress = Signal(float)
     log = Signal(str)
@@ -47,144 +40,6 @@ class Worker(QThread):
         except Exception as e:
             (common.DATA / "error.log").write_text(traceback.format_exc())
             self.failed.emit(str(e) or type(e).__name__)
-
-class Picker(QLabel):
-    """Drag = killfeed area, or click = pick outline colour."""
-    changed = Signal()
-
-    def __init__(self, cfg):
-        super().__init__()
-        self.cfg, self.frame, self.pipette, self.anchor = cfg, None, False, None
-        self.setFixedSize(960, 540)
-        self.setCursor(Qt.CrossCursor)
-
-    def show_frame(self, bgr):
-        self.frame = bgr
-        self.redraw()
-
-    def redraw(self):
-        if self.frame is None:
-            return
-        h, w = self.frame.shape[:2]
-        scale = min(960 / w, 540 / h)
-        self.vw, self.vh = int(w * scale), int(h * scale)
-        img = self.frame.copy()
-        x, y, rw, rh = self.cfg["roi"]
-        # preview what the detector sees at its working 1080p scale
-        big = cv2.resize(img, (int(w * 1080 / h), 1080))
-        bw = big.shape[1]
-        cx, cy = int(bw * x), int(1080 * y)
-        crop = big[cy:cy + int(1080 * rh), cx:cx + int(bw * rw)]
-        self.found = detect.find_boxes(crop, self.cfg["color"], self.cfg["tolerance"]) if crop.size else []
-        for bx, by, w2, h2 in self.found:
-            f = h / 1080
-            cv2.rectangle(img, (int((cx + bx) * f), int((cy + by) * f)),
-                          (int((cx + bx + w2) * f), int((cy + by + h2) * f)), (0, 255, 0), max(2, h // 360))
-        pm = pixmap(img).scaled(self.vw, self.vh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        p = QPainter(pm)
-        p.setPen(QPen(QColor("#ff7a1a"), 2, Qt.DashLine))
-        p.drawRect(QRect(int(x * self.vw), int(y * self.vh), int(rw * self.vw), int(rh * self.vh)))
-        p.end()
-        canvas = QPixmap(960, 540)
-        canvas.fill(QColor("black"))
-        p = QPainter(canvas)
-        p.drawPixmap(0, 0, pm)
-        p.end()
-        self.setPixmap(canvas)
-        self.changed.emit()
-
-    def _pos(self, e):
-        return (min(max(e.position().x() / self.vw, 0), 1), min(max(e.position().y() / self.vh, 0), 1))
-
-    def mousePressEvent(self, e):
-        if self.frame is None:
-            return
-        fx, fy = self._pos(e)
-        if self.pipette:
-            h, w = self.frame.shape[:2]
-            px, py = int(fx * (w - 1)), int(fy * (h - 1))
-            # take the reddest pixel nearby so a 1px outline is easy to hit
-            patch = self.frame[max(0, py - 3):py + 4, max(0, px - 3):px + 4].reshape(-1, 3).astype(int)
-            b, g, r = patch[(patch[:, 2] - patch[:, :2].max(axis=1)).argmax()]
-            self.cfg["color"] = [int(r), int(g), int(b)]
-            self.pipette = False
-            self.redraw()
-        else:
-            self.anchor = (fx, fy)
-
-    def mouseMoveEvent(self, e):
-        if self.anchor:
-            (ax, ay), (bx, by) = self.anchor, self._pos(e)
-            if abs(bx - ax) > 0.02 and abs(by - ay) > 0.02:
-                self.cfg["roi"] = [min(ax, bx), min(ay, by), abs(bx - ax), abs(by - ay)]
-                self.redraw()
-
-    def mouseReleaseEvent(self, e):
-        self.anchor = None
-
-class Calibrate(QDialog):
-    def __init__(self, cfg, path, parent):
-        super().__init__(parent)
-        self.setWindowTitle("Killfeed setup")
-        self.cfg, self.path = dict(cfg), path
-        self.info = common.probe(path)
-        lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("Scrub to a moment where your kill is showing. Drag a box around the killfeed area. "
-                             "A green box means it was detected."))
-        self.picker = Picker(self.cfg)
-        lay.addWidget(self.picker)
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(0, int(self.info["duration"] * 4))
-        self.slider.sliderReleased.connect(self.load)
-        self.slider.actionTriggered.connect(lambda _: None if self.slider.isSliderDown() else self.load())
-        lay.addWidget(self.slider)
-        self.clock = QLabel()
-        lay.addWidget(self.clock)
-        row = QHBoxLayout()
-        pip = QPushButton("Pipette: click the red outline")
-        pip.clicked.connect(lambda: setattr(self.picker, "pipette", True))
-        self.swatch = QLabel()
-        self.swatch.setFixedSize(30, 22)
-        self.tol = QSlider(Qt.Horizontal)
-        self.tol.setRange(10, 90)
-        self.tol.setValue(self.cfg["tolerance"])
-        self.tol.valueChanged.connect(lambda v: (self.cfg.update(tolerance=v), self.picker.redraw()))
-        reset = QPushButton("Reset")
-        reset.clicked.connect(self.reset)
-        row.addWidget(pip)
-        row.addWidget(self.swatch)
-        row.addWidget(QLabel("Tolerance"))
-        row.addWidget(self.tol)
-        row.addWidget(reset)
-        lay.addLayout(row)
-        self.status = QLabel()
-        lay.addWidget(self.status)
-        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
-        self.picker.changed.connect(self.update_status)
-        self.load()
-
-    def update_status(self):
-        r, g, b = self.cfg["color"]
-        self.swatch.setStyleSheet(f"background: rgb({r},{g},{b});")
-        self.status.setText(f"Detected in this frame: {len(self.picker.found)}")
-
-    def reset(self):
-        for k in ("roi", "color", "tolerance"):
-            self.cfg[k] = common.DEFAULTS[k]
-        self.tol.setValue(self.cfg["tolerance"])
-        self.picker.redraw()
-
-    def load(self):
-        t = self.slider.value() / 4
-        self.clock.setText(f"{int(t // 60)}:{t % 60:05.2f}")
-        r = common.run([common.tool("ffmpeg"), "-v", "error", "-hwaccel", "auto", "-ss", str(t), "-i", self.path,
-                        "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
-        img = cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR) if r.stdout else None
-        if img is not None:
-            self.picker.show_frame(img)
 
 class ClipTree(QTreeWidget):
     """Reorders its own rows; files dropped on it are passed up to the window."""
@@ -218,7 +73,7 @@ class Main(QMainWindow):
         top = QHBoxLayout()
         for text, fn in (("Choose song", self.pick_song), ("Add clips", self.pick_clips),
                          ("Output folder", self.pick_output_folder), ("Extend edit", self.pick_extend),
-                         ("Remove", self.remove), ("Killfeed setup", self.calibrate)):
+                         ("Remove", self.remove)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             top.addWidget(b)
@@ -230,7 +85,7 @@ class Main(QMainWindow):
         self.tree.setColumnWidth(0, 380)
         self.tree.setColumnWidth(1, 220)
         self.tree.setDragDropMode(QAbstractItemView.InternalMove)
-        self.tree.setIconSize(QSize(190, 26))
+        self.tree.setIconSize(QSize(36, 44))
         self.tree.itemClicked.connect(self.toggle_star)
         left.addWidget(self.tree, 1)
         self.log = QPlainTextEdit(readOnly=True)
@@ -307,8 +162,7 @@ class Main(QMainWindow):
                 continue
             ext = path.suffix.lower()
             if ext in AUDIO_EXT:
-                self.song = f
-                self.song_label.setText("Song: " + path.name)
+                self.set_song(f)
                 continue
             if f in self.clips():
                 continue
@@ -326,10 +180,16 @@ class Main(QMainWindow):
             it.setCheckState(0, Qt.Checked)
             self.tree.addTopLevelItem(it)
 
+    def set_song(self, f):
+        self.song = f
+        self.song_label.setText("Song: " + Path(f).name)
+
     def pick_song(self):
-        f, _ = QFileDialog.getOpenFileName(self, "Song", "", "Audio (*.mp3 *.wav *.flac *.m4a *.ogg *.aac)")
+        # an MP4 chosen here is the song; added any other way it is a clip
+        f, _ = QFileDialog.getOpenFileName(self, "Song", "",
+                                           "Audio or MP4 (*.mp3 *.wav *.flac *.m4a *.ogg *.aac *.mp4)")
         if f:
-            self.add_files([f])
+            self.set_song(f)
 
     def pick_clips(self):
         f, _ = QFileDialog.getOpenFileNames(self, "Clips", "", "Video files (all formats) (*)")
@@ -397,25 +257,6 @@ class Main(QMainWindow):
                         extension_metadata=self.extension_metadata.isChecked())
         common.save_cfg(self.cfg)
         return dict(self.cfg)
-
-    def calibrate(self):
-        sel = self.tree.currentItem()
-        while sel is not None and sel.parent() is not None:
-            sel = sel.parent()
-        path = sel.data(0, Qt.UserRole) if sel else (self.clips() or [None])[0]
-        if not path:
-            return self.say("Add a clip first.")
-        try:
-            d = Calibrate(self.cfg, path, self)
-        except Exception as e:
-            return self.say(str(e))
-        if d.exec():
-            self.cfg.update({k: d.cfg[k] for k in ("roi", "color", "tolerance")})
-            common.save_cfg(self.cfg)
-            for it in self.items():
-                it.takeChildren()
-                it.setText(1, "not scanned")
-            self.scanned.clear()
 
     # ---- work
     def busy(self, on):
@@ -505,7 +346,7 @@ class Main(QMainWindow):
         cfg = self.settings()
         moms = self.selected_moments()
         if not moms:
-            return self.say("No kills found. Open Killfeed setup and check you get a green box.")
+            return self.say("No kills found. Your team icon must be visible at the bottom middle of the recording.")
         extending = bool(self.extend_state and self.extend_target)
         if extending:
             out = str(self.extend_target)
@@ -528,8 +369,6 @@ class Main(QMainWindow):
             w.log.emit(f"{mus['bpm']:.0f} BPM, {len(mus['drops'])} drops found")
             start_time = float(state["last_end"]) if extending else 0.0
             p = plan.build(moms, mus, cfg["order"], start_time=start_time)
-            if p["skipped"]:
-                w.log.emit(f"Song ran out: {p['skipped']} moments left out")
             if extending:
                 chunk = str(Path(out).with_name(Path(out).stem + ".fragforge_append.mp4"))
                 w.log.emit("Rendering only the new section...")
@@ -555,7 +394,8 @@ class Main(QMainWindow):
                     combined.unlink(missing_ok=True)
             else:
                 render.render(p, song, out, cfg, w.progress.emit, w.log.emit, lambda: w.stop)
-            return {"out": out, "last_end": p["segments"][-1]["end"], "song": song, "cfg": cfg}
+            return {"out": out, "last_end": p["segments"][-1]["end"], "song": song, "cfg": cfg,
+                    "unused": p["unused"]}
 
         def done(result):
             metadata = {"song": result["song"], "last_end": result["last_end"], "cfg": result["cfg"]}
@@ -567,6 +407,10 @@ class Main(QMainWindow):
             self.extend_state = None
             self.extend_target = None
             self.say(f"Done: {result['out']}")
+            if result["unused"]:
+                self.say(f"The song ended before these {len(result['unused'])} video(s) were used at all:")
+                for p in result["unused"]:
+                    self.say("  " + Path(p).name)
 
         self.launch(job, done)
 

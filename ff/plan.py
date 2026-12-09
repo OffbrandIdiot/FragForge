@@ -52,6 +52,9 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0):
     last_beat = int(np.searchsorted(beats, music["duration"] - 0.2))
     drops = music["drops"]
 
+    def impact(b):
+        return float(music["impact"][min(b, len(music["impact"]) - 1)])
+
     if order == "Chronological":
         import os
         moms.sort(key=lambda m: (os.path.getmtime(m["path"]), m["path"], m["kills"][0]["t"]))
@@ -70,7 +73,7 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0):
     if start_time <= 0 and drops and need < last_beat:
         cursor = max(0, min(drops[0] - 8 * per, last_beat - need))
 
-    segs, queue, skipped = [], list(moms), 0
+    segs, queue = [], list(moms)
     while queue and cursor < last_beat - 2 * per:
         nxt = next((d for d in drops if d >= cursor + per), None)
         pick = 0
@@ -95,13 +98,14 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0):
                 kb.append(kb[-1] + g)
             end = kb[-1] + per
             if kb[-1] >= last_beat:
-                skipped += 1
                 break
             ko = [float(beats[b]) for b in kb]
             start_o, end_o = float(beats[cursor]), min(float(beats[end]), music["duration"])
             segs.append({
                 "path": m["path"], "start": start_o, "end": end_o,
-                "kills": [{"out": o, "src": k["t"], "png": k["png"], "drop": b in drops}
+                "hit_in": impact(cursor), "hit_out": impact(end),   # strength of each transition
+                "kills": [{"out": o, "src": k["t"], "drop": b in drops,
+                           "impact": impact(b)}
                           for o, b, k in zip(ko, kb, c)],
                 "anchors": _anchors([k["t"] for k in c], ko, start_o, end_o,
                                     infos[m["path"]]["duration"] - 0.02),
@@ -110,9 +114,10 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0):
     if not segs:
         raise ValueError("The song is too short for these moments")
     t0 = segs[0]["start"]
+    # video files the song ended before reaching at all; one used in part counts as used
+    used = {s["path"] for s in segs}
     return {"segments": segs, "music_start": t0, "length": segs[-1]["end"] - t0,
-            "beats": [float(b) for b in beats if t0 <= b <= segs[-1]["end"]],
-            "energy": music["energy"], "all_beats": music["beats"], "skipped": len(queue) + skipped}
+            "unused": [p for p in dict.fromkeys(m["path"] for m in moms) if p not in used]}
 
 def src_time(seg, t):
     o, s = zip(*seg["anchors"])

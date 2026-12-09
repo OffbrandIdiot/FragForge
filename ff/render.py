@@ -239,8 +239,6 @@ class Effects:
     """Per-frame shader settings. Kills rotate through four looks."""
     def __init__(self, plan, w, h, k):
         self.plan, self.w, self.h, self.k = plan, w, h, k
-        self.beats = np.array(plan["beats"])
-        self.all = np.array(plan["all_beats"])
         n = 0
         self.style = []
         for s in plan["segments"]:
@@ -255,67 +253,51 @@ class Effects:
             d = t - kill["out"]
             style = (self.style[si] + i) % 4
             big = 1.6 if kill["drop"] else 1.0
+            p = k * kill["impact"]   # soft parts of the song hit softer
             if -0.14 < d < 0:   # creep in before the shot
-                u["zoom"] += 0.05 * k * (1 + d / 0.14)
+                u["zoom"] += 0.05 * p * (1 + d / 0.14)
             elif d >= 0:
-                hit = float(np.exp(-d * 10)) * k * big
+                hit = float(np.exp(-d * 10)) * p * big
                 u["zoom"] += 0.16 * hit + 0.07 * k * min(d, 0.6)   # punch, then slow push-in
-                u["radial"] += 0.12 * float(np.exp(-d * 16)) * k * big
+                u["radial"] += 0.12 * float(np.exp(-d * 16)) * p * big
                 u["split"] += 14 * hit
                 shake += 24 * hit
-                u["flash"] += (0.8 if kill["drop"] else 0.18) * k * float(np.exp(-d * 18))
+                u["flash"] += (0.8 if kill["drop"] else 0.18) * p * float(np.exp(-d * 18))
                 if style == 1:
-                    u["angle"] += 0.07 * float(np.exp(-d * 6)) * k * (1 if self.style[si] % 8 < 4 else -1)
-                    u["zoom"] += 0.08 * float(np.exp(-d * 6)) * k
+                    u["angle"] += 0.07 * float(np.exp(-d * 6)) * p * (1 if self.style[si] % 8 < 4 else -1)
+                    u["zoom"] += 0.08 * float(np.exp(-d * 6)) * p
                 elif style == 2:
-                    u["glitch"] += k * max(0.0, 1 - d / 0.18)
+                    u["glitch"] += p * max(0.0, 1 - d / 0.18)
                     u["split"] += 18 * hit
                 elif style == 3:
-                    u["mono"] = max(u["mono"], 0.9 * k * max(0.0, 1 - d / 0.5))
+                    u["mono"] = max(u["mono"], 0.9 * p * max(0.0, 1 - d / 0.5))
                     u["flash"] += 0.35 * hit
-        j = int(np.searchsorted(self.beats, t, "right")) - 1
-        if j >= 0:   # bounce on the beat in loud parts
-            gi = max(0, min(len(self.plan["energy"]) - 1,
-                            int(np.searchsorted(self.all, self.beats[j], "right")) - 1))
-            e = self.plan["energy"][gi]
-            u["zoom"] += float(0.025 * k * e * e * np.exp(-(t - self.beats[j]) * 12))
         # transition across every cut: whip left, whip right, zoom through
         w, edge = 0.0, 0.0
         if t - seg["start"] < 0.11 and si:
             w, edge = 1 - (t - seg["start"]) / 0.11, -1
             kind = (si - 1) % 3
+            p = k * seg["hit_in"]
         elif seg["end"] - t < 0.11 and si < len(self.plan["segments"]) - 1:
             w, edge = 1 - (seg["end"] - t) / 0.11, 1
             kind = si % 3
+            p = k * seg["hit_out"]
         dx = shake * float(np.sin(t * 97))
         dy = shake * float(np.cos(t * 131))
         if edge:
             if kind == 2:
-                u["radial"] += 0.35 * w * k
-                u["zoom"] += 0.35 * w * w * k
+                u["radial"] += 0.35 * w * p
+                u["zoom"] += 0.35 * w * w * p
             else:
                 direction = 1 if kind == 0 else -1
-                u["whip"] = w * k * direction * 2
-                dx += edge * direction * w * w * self.w * 0.3 * k
-                u["zoom"] += 0.1 * w * k
+                u["whip"] = w * p * direction * 2
+                dx += edge * direction * w * w * self.w * 0.3 * p
+                u["zoom"] += 0.1 * w * p
         u["zoom"] += shake / min(self.w, self.h) * 2.2
         u["flash"] = min(u["flash"], 0.85)
         u["offset"] = (dx, dy)
         u["time"] = float(t)
         return {n: v if n == "offset" else float(v) for n, v in u.items()}
-
-def _overlay_feed(img, feed, seg, t):
-    """Vertical/square crops lose the corner killfeed, so redraw your entry up top."""
-    y = int(img.shape[0] * 0.1)
-    for k in [k for k in seg["kills"] if 0 <= t - k["out"] < 2.2][-3:]:
-        if k["png"] not in feed:
-            c = cv2.imdecode(np.fromfile(k["png"], np.uint8), cv2.IMREAD_COLOR)
-            s = min(1.5, img.shape[1] * 0.8 / c.shape[1])
-            feed[k["png"]] = cv2.cvtColor(cv2.resize(c, None, fx=s, fy=s), cv2.COLOR_BGR2BGRA)
-        c = feed[k["png"]]
-        x = (img.shape[1] - c.shape[1]) // 2
-        img[y:y + c.shape[0], x:x + c.shape[1]] = c
-        y += c.shape[0] + 8
 
 def _rife_windows(seg, fps, tmp):
     spans = []
@@ -373,17 +355,11 @@ def render(plan, music_path, out_path, cfg, progress=lambda f: None, log=lambda 
         fx = Effects(plan, w, h, k)
         t0 = plan["music_start"]
         total = int(plan["length"] * FPS)
-        done, feed, overlays = 0, {}, []
-        vertical = cfg["ratio"] in ("9:16", "1:1")
+        done = 0
         began = time.time()
 
         def emit(keep):
             for raw in gpu.pop(keep):
-                seg, t = overlays.pop(0)
-                if vertical:
-                    img = np.frombuffer(raw, np.uint8).reshape(h, w, 4).copy()
-                    _overlay_feed(img, feed, seg, t)
-                    raw = img.tobytes()
                 frames.put(raw)
 
         for si, seg in enumerate(segs):
@@ -417,7 +393,6 @@ def render(plan, music_path, out_path, cfg, progress=lambda f: None, log=lambda 
                     left = plan["length"] - done / FPS
                     gpu.draw({**fx.at(t, si), "useRgb": gen is not None, "blend": float(mix),
                               "cover": cover, "k": float(k), "fade": float(min(1.0, max(0.0, left / 0.8)))})
-                    overlays.append((seg, t))
                     emit(2)
                     done += 1
                     if done % 15 == 0:

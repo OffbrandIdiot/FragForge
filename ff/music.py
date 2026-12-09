@@ -1,4 +1,4 @@
-"""Beats, drops and energy from the song (numpy only)."""
+"""Beats, drops and how hard each beat hits (numpy only)."""
 import numpy as np
 from .common import read_audio
 
@@ -70,5 +70,12 @@ def analyze(path):
             break
         if all(abs(i - d) >= 24 for d in drops):
             drops.append(int(i))
-    return {"beats": times.tolist(), "energy": np.clip(mix, 0, 1).tolist(),
+    # how hard each beat hits: mostly how loud that part is, then how sharp the attack is
+    near = int(0.07 * fps) + 1
+    hit = np.array([onset[max(0, i - near):i + near + 1].max(initial=0)
+                    for i in (times * fps).astype(int)])
+    hit = hit / (np.percentile(hit, 95) + 1e-9)
+    raw = mix * (0.6 + 0.4 * np.clip(hit, 0, 1))
+    impact = 0.2 + 0.8 * np.clip((raw - 0.15) / 0.7, 0, 1) ** 1.3   # never fully flat
+    return {"beats": times.tolist(), "impact": impact.tolist(),
             "drops": sorted(drops), "bpm": 60 / step, "duration": len(y) / SR}
