@@ -9,6 +9,8 @@ Notes carried over from the design chat. The code in this repo is the source of 
 - High-energy style: short kill shots, an effect and slow-mo on each kill, quick transition, no dead footage.
 - Handle very long clips. Auto-detect FPS (mostly 60, newer recordings 150).
 - Toggles for keeping game sound and for removing voices (keep game SFX).
+- Game sound of all clips is brought to the same volume, loud enough to hear over the song (`audio.level_gain`, tuned with
+  `GAME_LEVEL`; it follows the song's loudness, and `limit` tames peaks instead of turning the whole mix down).
 - Use the GPU as much as possible (RTX 3090).
 - Detect kills from the icon at the bottom middle, not the killfeed (replaced the killfeed
   detector and its manual setup screen).
