@@ -344,7 +344,7 @@ class DemoTab(QWidget):
         self.start.setRange(0, 900)
         self.start.setDecimals(1)
         self.start.setSuffix(" s")
-        self.start.setSpecialValueText("Auto (first drop)")
+        self.start.setSpecialValueText("Beginning")
         opts.addRow("Song", self.song_label)
         opts.addRow(srow)
         opts.addRow("Start song at", self.start)

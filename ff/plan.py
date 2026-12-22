@@ -107,11 +107,11 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0, fx=None, cal=No
     def length(m):
         return sum(2 * per + sum(gaps(c)) for c in _clusters(m["kills"]))
 
-    # skip a long intro if there is less footage than song
-    need = sum(length(m) for m in moms)
+    # always from the start of the song, however little footage there is (the owner asked for this):
+    # the first shot covers the moment before the first beat too
     cursor = max(0, int(np.searchsorted(beats, start_time, side="left")))
-    if start_time <= 0 and drops and need < last_beat:
-        cursor = max(0, min(drops[0] - 8 * per, last_beat - need))
+    if start_time <= 0:
+        beats[0] = 0.0
 
     segs, queue = [], list(moms)
     while queue and cursor < last_beat - 2 * per:

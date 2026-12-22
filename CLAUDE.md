@@ -13,6 +13,7 @@ Notes carried over from the design chat. The code in this repo is the source of 
 - Detect kills from the icon at the bottom middle, not the killfeed (replaced the killfeed
   detector and its manual setup screen).
 - Effect pulses only on kills and transitions, scaled by how hard the song hits there.
+- Edits always start at the start of the song, even with little footage (no skipping ahead to a drop); they end when the footage does.
 
 ## Layout
 - `app.py` UI
