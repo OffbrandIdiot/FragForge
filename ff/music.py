@@ -77,5 +77,8 @@ def analyze(path):
     hit = hit / (np.percentile(hit, 95) + 1e-9)
     raw = mix * (0.6 + 0.4 * np.clip(hit, 0, 1))
     impact = 0.2 + 0.8 * np.clip((raw - 0.15) / 0.7, 0, 1) ** 1.3   # never fully flat
+    # where the sound really stops: many files end in seconds of silence, and the edit must not run into it
+    loud = np.nonzero(rms > np.percentile(rms, 95) * 0.01)[0]       # above -40 dB of the loud parts
+    end = min(len(y) / SR, (loud[-1] + 1) * HOP / SR + 0.3) if len(loud) else len(y) / SR
     return {"beats": times.tolist(), "impact": impact.tolist(),
-            "drops": sorted(drops), "bpm": 60 / step, "duration": len(y) / SR}
+            "drops": sorted(drops), "bpm": 60 / step, "duration": len(y) / SR, "end": end}

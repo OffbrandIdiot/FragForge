@@ -1,8 +1,9 @@
 """Turn moments + beats into segments whose kills land exactly on beats."""
+import os
 import numpy as np
 from .common import probe
 from .detect import score
-from . import styles
+from . import styles, killtype
 
 PRE_LEN = 0.16             # output seconds of slow-mo leading into a kill
 POST_LEN = 0.30            # output seconds of slow-mo between kills of one spray
@@ -16,25 +17,51 @@ def speeds(fx):
     return (slow(0.5), slow(0.11 / 0.30), slow(0.4) if fx["tail_slow"] else 1.0,
             1.6 if fx["fast_lead"] else 1.0)
 
-def _anchors(kill_src, kill_out, start_out, end_out, dur, sp=None):
-    """Piecewise-linear map output time -> source time."""
+def _anchors(kill_src, kill_out, start_out, end_out, dur, sp=None, slow_len=1.0, tail=True):
+    """Piecewise-linear map output time -> source time. slow_len stretches how long the slow-mo lasts."""
+    pre_len, post_len = PRE_LEN * slow_len, POST_LEN * slow_len
     pre_v, post_v, tail_v, lead_v = sp or speeds(styles.BALANCED)
     lead = kill_out[0] - start_out
-    pre_o = min(PRE_LEN, lead * 0.5)
+    pre_o = min(pre_len, lead * 0.5)
     pre_s = pre_o * pre_v
     pts = [(start_out, max(0.0, kill_src[0] - pre_s - (lead - pre_o) * lead_v))]
     for i, (s, o) in enumerate(zip(kill_src, kill_out)):
         prev_o, prev_s = pts[-1]
-        a_o = min(PRE_LEN, (o - prev_o) * 0.5)
+        a_o = min(pre_len, (o - prev_o) * 0.5)
         a_s = min(a_o * pre_v, max(s - prev_s, 0))
         pts += [(o - a_o, max(prev_s, s - a_s)), (o, s)]
         if i + 1 < len(kill_out):
-            b_o = min(POST_LEN, (kill_out[i + 1] - o) * 0.6)
+            b_o = min(post_len, (kill_out[i + 1] - o) * 0.6)
             b_s = min(b_o * post_v, (kill_src[i + 1] - s) * 0.6)
             pts.append((o + b_o, s + b_s))
+    if not tail:
+        return pts
     last_o, last_s = pts[-1]
     pts.append((end_out, max(last_s, min(dur, last_s + (end_out - last_o) * tail_v))))
     return pts
+
+def _rewind(pts, end_out, dur, rev):
+    """Continue a shot's anchors (which end on its last kill) with the reverse edit: play on for a moment,
+    freeze at the turnaround, then rewind along a speed curve until the cut.
+    -> (anchors, info for the renderer and audio)"""
+    kill_o, kill_s = pts[-1]
+    post = end_out - kill_o
+    fwd = min(rev["start"], post * 0.6)
+    hold = min(rev["hold"], post * 0.2)
+    turn_o = kill_o + fwd
+    turn_s = min(dur, kill_s + fwd)
+    r0 = turn_o + hold
+    back = max(0.05, min(rev["length"], turn_s - pts[0][1]))      # never rewind past the start of the shot
+    gamma = 1.0 + rev["snap"] / 100.0 * 3.0
+    out = pts + [(turn_o, turn_s)]
+    if hold > 1e-3:
+        out.append((r0, turn_s))
+    n = 14
+    for i in range(1, n + 1):
+        u = i / n
+        out.append((r0 + u * (end_out - r0), turn_s - back * u ** gamma))
+    return out, {"turn_o": turn_o, "r0": r0, "r1": end_out, "s_turn": turn_s, "s_end": turn_s - back,
+                 "gamma": gamma}
 
 def _clusters(kills):
     out = [[kills[0]]]
@@ -45,9 +72,12 @@ def _clusters(kills):
             out.append([k])
     return out
 
-def build(moms, music, order="Auto", infos=None, start_time=0.0, fx=None):
-    fx = styles.normalize(fx)
-    sp = speeds(fx)
+def build(moms, music, order="Auto", infos=None, start_time=0.0, fx=None, cal=None):
+    """cal: kill-type limits from killtype.calibrate (None = defaults). A kill that already has a "type"
+    (the demo sets them) keeps it."""
+    fx = styles.effective(styles.normalize(fx))
+    reverse = fx["mode"] == "reverse"
+    rev = styles.rev_fx(fx)
     moms = [m for m in moms if m["on"] and m["kills"]]
     if not moms:
         raise ValueError("No kills selected")
@@ -59,14 +89,14 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0, fx=None):
     step = float(np.median(np.diff(beats)))
     per = max(1, int(round(0.45 / step)))   # beats before and after each kill
     beats = np.concatenate([beats, beats[-1] + step * np.arange(1, 400)])
-    last_beat = int(np.searchsorted(beats, music["duration"] - 0.2))
+    song_end = music.get("end", music["duration"])     # trailing silence is not part of the song
+    last_beat = int(np.searchsorted(beats, song_end - 0.2))
     drops = music["drops"]
 
     def impact(b):
         return float(music["impact"][min(b, len(music["impact"]) - 1)])
 
     if order == "Chronological":
-        import os
         moms.sort(key=lambda m: (os.path.getmtime(m["path"]), m["path"], m["kills"][0]["t"]))
     elif order == "Auto":
         moms.sort(key=score)    # weakest first; the best are pulled out for drops
@@ -113,15 +143,26 @@ def build(moms, music, order="Auto", infos=None, start_time=0.0, fx=None):
             dur = infos[m["path"]]["duration"] - 0.02
             # the kill moment (slow-mo, effects, gunshot slice) happens kill_offset after the detected time
             ks = [min(dur, max(0.0, k["t"] + fx["kill_offset"])) for k in c]
-            start_o, end_o = float(beats[cursor]), min(float(beats[end]), music["duration"])
+            types = [k.get("type") or killtype.label(k, cal) for k in c]
+            # slow-mo is per shot, so it follows the first kill's type
+            t0 = styles.type_fx(fx, types[0])
+            sp = speeds(dict(fx, slow_amount=t0["slow_amount"]))
+            start_o, end_o = float(beats[cursor]), min(float(beats[end]), song_end)
+            if reverse:
+                anchors, rinfo = _rewind(_anchors(ks, ko, start_o, end_o, dur, sp, t0["slow_len"], tail=False),
+                                         end_o, dur, rev)
+            else:
+                anchors = _anchors(ks, ko, start_o, end_o, dur, sp, t0["slow_len"])
             segs.append({
                 "path": m["path"], "start": start_o, "end": end_o,
                 "hit_in": impact(cursor), "hit_out": impact(end),   # strength of each transition
                 "kills": [{"out": o, "src": s, "drop": b in drops,
-                           "impact": impact(b)}
-                          for o, b, s in zip(ko, kb, ks)],
-                "anchors": _anchors(ks, ko, start_o, end_o, dur, sp),
+                           "impact": impact(b), "type": ty}
+                          for o, b, s, ty in zip(ko, kb, ks, types)],
+                "anchors": anchors,
             })
+            if reverse:
+                segs[-1]["rev"] = rinfo
             cursor = end
     if not segs:
         raise ValueError("The song is too short for these moments")

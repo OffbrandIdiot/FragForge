@@ -5,8 +5,8 @@ from pathlib import Path
 import cv2
 import moderngl
 import numpy as np
-from .common import tool, popen, run, probe, read_exact, prefer_hw_decode
-from . import audio, styles
+from .common import tool, popen, run, probe, read_exact, prefer_hw_decode, meta_args, TEMP
+from . import audio, gpus, styles
 from .plan import src_time
 
 FPS = 60
@@ -23,8 +23,8 @@ FRAG = """
 uniform sampler2D y0, c0, y1, c1, rgb;
 uniform bool useRgb;
 uniform float blend, zoom, angle, radial, whip, split, glitch, mono, flash, fade, k, time;
-uniform float shock, shockr, pixel, invert, mirror, glow, vig, blur, dip, grade;
-uniform vec2 res, cover, offset, whipdir;
+uniform float shock, shockr, pixel, invert, mirror, glow, vig, blur, dip, grade, slices, ink, px;
+uniform vec2 res, cover, offset, whipdir, stretch;
 out vec4 color;
 
 vec3 yuv(sampler2D ty, sampler2D tc, vec2 uv) {
@@ -52,12 +52,16 @@ void main() {
     vec2 p = gl_FragCoord.xy / res;
     vec2 d = (p - 0.5) * res;
     float s = sin(angle), c = cos(angle);
-    d = mat2(c, s, -s, c) * d / zoom;
+    d = mat2(c, s, -s, c) * d / zoom / stretch;
     vec2 q = d / res + 0.5 + offset / res;
     if (glitch > 0.01) {
         float row = floor(p.y * 24.0);
         float n = fract(sin(row * 91.7 + floor(time * 30.0) * 13.1) * 43758.5);
         if (n > 0.65) q.x += (n - 0.82) * 0.25 * glitch;
+    }
+    if (abs(slices) > 0.001) {      // bands of the picture slide in opposite directions
+        float band = floor(p.y * 7.0);
+        q.x += slices * (mod(band, 2.0) < 0.5 ? 1.0 : -1.0) * (0.6 + 0.4 * fract(sin(band * 37.3) * 917.0));
     }
     if (pixel > 1.5) {
         vec2 cell = vec2(pixel) / res;
@@ -91,7 +95,7 @@ void main() {
         vec3 b = vec3(0.0);
         for (int i = 0; i < 8; i++) {
             float a = 0.7854 * float(i);
-            b += max(fetch(q + vec2(cos(a), sin(a)) * 14.0 / res) - 0.55, 0.0);
+            b += max(fetch(q + vec2(cos(a), sin(a)) * 14.0 * px / res) - 0.55, 0.0);
         }
         col += b / 8.0 * glow * 2.0 + col * glow * 0.12;
     }
@@ -103,6 +107,8 @@ void main() {
     float r = length((p - 0.5) * 2.0) / 1.414;
     col *= 1.0 - 0.45 * gk * pow(clamp(r - 0.35, 0.0, 1.0), 1.5);
     col *= 1.0 - vig * pow(clamp(r - 0.15, 0.0, 1.0), 1.2);
+    if (ink > 0.001)                // high-contrast black and white, like an anime impact frame
+        col = mix(col, vec3(smoothstep(0.42, 0.58, dot(col, vec3(0.2126, 0.7152, 0.0722)))), ink);
     col = mix(col, 1.0 - col, invert);
     col = mix(col, vec3(1.0), flash) * fade * (1.0 - dip);
     color = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -226,6 +232,7 @@ class Source:
         self.i, self.cur = 0, self.q.get()
         if self.cur is None:
             raise ValueError(f"Could not decode {Path(self.path).name}")
+        self._seen()
         self.nxt = self.q.get()
 
     def _pump(self):
@@ -264,6 +271,7 @@ class Source:
         while int(pos) > self.i and self.nxt is not None:
             self.cur, self.nxt = self.nxt, self.q.get()
             self.i += 1
+            self._seen()
         frac = min(max(pos - self.i, 0.0), 1.0)
         if self.nxt is None:
             return self.cur, None, 0.0
@@ -271,11 +279,34 @@ class Source:
             return self.cur, self.nxt, frac
         return (self.nxt if frac >= 0.5 else self.cur), None, 0.0
 
+    def _seen(self):
+        """Called for every frame the shot steps through (RewindSource keeps some of them)."""
+
     def close(self):
         self.dead = True
         if self.p:
             self.p.kill()
         self.thread.join(timeout=5)
+
+class RewindSource(Source):
+    """A shot that can play backwards: frames from keep_from on are remembered as they go by, and a time
+    earlier than the furthest one reached is answered from that memory (the reverse edit's rewind)."""
+    def __init__(self, path, start, end, fps, w, h, hw=True, keep_from=0.0):
+        self.hist, self.keep_idx, self.top = {}, max(0, int((keep_from - start) * fps) - 1), -1.0
+        super().__init__(path, start, end, fps, w, h, hw)
+
+    def _seen(self):
+        if self.i >= self.keep_idx and self.cur is not None:
+            self.hist[self.i] = self.cur
+
+    def get(self, t, blend):
+        if t >= self.top - 1e-9:
+            self.top = t
+            return super().get(t, blend)
+        idx = int(max(0.0, t - self.start) * self.fps)
+        if idx not in self.hist and self.hist:
+            idx = min(self.hist, key=lambda k: abs(k - idx))
+        return self.hist.get(idx, self.cur), None, 0.0
 
 def rife_tool():
     return tool("rife-ncnn-vulkan")
@@ -296,7 +327,8 @@ class Rife:
         if n < 2:
             return
         exe = rife_tool()
-        run([exe, "-i", str(d / "in"), "-o", str(d / "out"), "-n", str(n * 4), "-j", "4:4:4",
+        pick = ["-g", str(gpus.CURRENT["vk"])] if gpus.CURRENT else []       # the card chosen in settings
+        run([exe, "-i", str(d / "in"), "-o", str(d / "out"), "-n", str(n * 4), "-j", "4:4:4", *pick,
              "-m", str(Path(exe).parent / "rife-v4.6"), "-f", "%08d.jpg"])
         self.files = sorted((d / "out").iterdir())
 
@@ -315,13 +347,20 @@ class Rife:
     def _load(f):
         return cv2.imdecode(np.fromfile(f, np.uint8), cv2.IMREAD_COLOR)
 
-def encoder():
-    """Pick the first hardware H.264 encoder that actually works, else use x264."""
-    candidates = [
-        ("NVIDIA NVENC", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]),
-        ("AMD AMF", ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
-        ("Intel Quick Sync", ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "19"]),
-    ]
+def encoder(sel=None):
+    """Pick the first hardware H.264 encoder that actually works, else use x264. With a card chosen in
+    settings, that card's encoder is tried first (and only that NVIDIA card is used for NVENC)."""
+    nv = ["-gpu", str(sel["nv"])] if sel and sel["vendor"] == "nvidia" else []
+    candidates = {
+        "nvidia": ("NVIDIA NVENC", ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0", *nv]),
+        "amd": ("AMD AMF", ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "19", "-qp_p", "19"]),
+        "intel": ("Intel Quick Sync", ["-c:v", "h264_qsv", "-preset", "faster", "-global_quality", "19"]),
+    }
+    order = ["nvidia", "amd", "intel"]
+    if sel and sel["vendor"] in order:
+        order.remove(sel["vendor"])
+        order.insert(0, sel["vendor"])
+    candidates = [candidates[v] for v in order]
     for name, args in candidates:
         r = run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1,format=bgra",
                  *args, "-frames:v", "1", "-f", "null", "-"])
@@ -331,9 +370,11 @@ def encoder():
 
 class Effects:
     """Per-frame shader settings from the chosen kill effects, accent looks and transitions."""
-    def __init__(self, plan, w, h, k, fx=None):
+    def __init__(self, plan, w, h, k, fx=None, px=None):
+        """px: size of one "effect pixel". Shake, RGB split, blur... are written for 1080p and scale with it."""
         self.plan, self.w, self.h, self.k = plan, w, h, k
-        self.fx = fx = styles.normalize(fx)
+        self.px = min(w, h) / 1080 if px is None else px
+        self.fx = fx = styles.effective(styles.normalize(fx))
         self.kill, self.accents, self.trans = set(fx["kill"]), fx["accents"], fx["transitions"]
         n = 0
         self.style = []
@@ -341,42 +382,45 @@ class Effects:
             self.style.append(n)
             n += len(sg["kills"])
 
-    def _accents(self, n):
-        if not self.accents:
+    def _accents(self, n, accents):
+        if not accents:
             return ()
-        return self.accents if self.fx["accent_mode"] == "stack" else (self.accents[n % len(self.accents)],)
+        return accents if self.fx["accent_mode"] == "stack" else (accents[n % len(accents)],)
 
     def at(self, t, si):
-        k, fx, seg = self.k, self.fx, self.plan["segments"][si]
+        k, fx, seg, px = self.k, self.fx, self.plan["segments"][si], self.px
         u = dict(zoom=1.0, angle=0.0, radial=0.0, whip=0.0, split=0.0, glitch=0.0, mono=0.0, flash=0.0,
                  shock=0.0, shockr=0.0, pixel=0.0, invert=0.0, mirror=0.0, glow=0.0, vig=0.0, blur=0.0,
-                 dip=0.0, grade=1.0 if fx["grade"] else 0.0)
-        whipdir = (1.0, 0.0)
+                 dip=0.0, slices=0.0, ink=0.0, grade=1.0 if fx["grade"] else 0.0)
+        whipdir, stretch = (1.0, 0.0), (1.0, 1.0)
         shake = 0.0
         ex = lambda d, rate: float(np.exp(-d * rate))
         for i, kill in enumerate(seg["kills"]):
-            d = t - kill["out"]
+            tf = styles.type_fx(fx, kill.get("type"))       # this kind of kill's own look and timing
+            kfx = tf["kill"]
+            d = t - kill["out"] - tf["offset"]
             n = self.style[si] + i
             big = 1.6 if kill["drop"] and fx["drop_boost"] else 1.0
-            p = k * kill["impact"]   # soft parts of the song hit softer
+            p = k * kill["impact"] * tf["strength"]   # soft parts of the song hit softer
             if d < 0:   # creep in before the shot
                 if d > -0.14 and fx["pushin"]:
                     u["zoom"] += 0.05 * p * (1 + d / 0.14)
                 continue
+            d /= tf["length"]       # longer length = the effect plays out more slowly
             hit = ex(d, 10) * p * big
             if fx["pushin"]:
                 u["zoom"] += 0.07 * k * min(d, 0.6)
-            if "punch" in self.kill:
+            if "punch" in kfx:
                 u["zoom"] += 0.16 * hit
-            if "radial" in self.kill:
+            if "radial" in kfx:
                 u["radial"] += 0.12 * ex(d, 16) * p * big
-            if "rgb_split" in self.kill:
+            if "rgb_split" in kfx:
                 u["split"] += 14 * hit
-            if "shake" in self.kill:
+            if "shake" in kfx:
                 shake += 24 * hit
-            if "flash" in self.kill:
+            if "flash" in kfx:
                 u["flash"] += (0.8 if kill["drop"] and fx["drop_boost"] else 0.18) * p * ex(d, 18)
-            for a in self._accents(n):
+            for a in self._accents(n, tf["accents"]):
                 if a == "tilt":
                     u["angle"] += 0.07 * ex(d, 6) * p * (1 if self.style[si] % 8 < 4 else -1)
                     u["zoom"] += 0.08 * ex(d, 6) * p
@@ -402,20 +446,22 @@ class Effects:
                 elif a == "vignette":
                     u["vig"] += 0.9 * p * ex(d, 4)
         # transition across every cut; the same kind is used on both sides of it
-        L = fx["trans_len"]
         w, edge, kind, p = 0.0, 0.0, None, 0.0
         last = len(self.plan["segments"]) - 1
         if self.trans:
-            if t - seg["start"] < L and si:
-                w, edge, p = 1 - (t - seg["start"]) / L, -1, k * seg["hit_in"]
-                kind = self.trans[(si - 1) % len(self.trans)]
+            L = fx["trans_len"]
+            entry = self.trans[(si - 1) % len(self.trans)]
+            # punchy transitions land hard and take a little longer to settle after the cut
+            settle = min(L * styles.SETTLE.get(entry, 1.0), max(L, (seg["end"] - seg["start"]) * 0.4))
+            if t - seg["start"] < settle and si:
+                w, edge, p, kind = 1 - (t - seg["start"]) / settle, -1, k * seg["hit_in"], entry
             elif seg["end"] - t < L and si < last:
                 w, edge, p = 1 - (seg["end"] - t) / L, 1, k * seg["hit_out"]
                 kind = self.trans[si % len(self.trans)]
-        dx = shake * float(np.sin(t * 97))
-        dy = shake * float(np.cos(t * 131))
+        dx = shake * px * float(np.sin(t * 97))
+        dy = shake * px * float(np.cos(t * 131))
         if kind:
-            ww = w * w
+            ww, out = w * w, edge > 0        # out: still on the shot before the cut
             if kind in ("whip_left", "whip_right"):
                 direction = 1 if kind == "whip_left" else -1
                 u["whip"] = w * p * direction * 2
@@ -449,12 +495,56 @@ class Effects:
                 u["flash"] += 0.12 * w * p
             elif kind == "dip_black":
                 u["dip"] += min(0.95, 0.95 * ww * p)
-        u["zoom"] += shake / min(self.w, self.h) * 2.2
+            elif kind == "slam":            # a small wind-up, then the next shot lands on the camera
+                if out:
+                    u["zoom"] -= 0.12 * ww * p
+                else:
+                    u["zoom"] += 0.85 * w * ww * p
+                    u["radial"] += 0.22 * ww * p
+                    u["flash"] += 0.25 * ww * w * p
+                    shake2 = 46 * ww * p
+                    shake += shake2
+                    dx += shake2 * px * float(np.sin(t * 97))
+                    dy += shake2 * px * float(np.cos(t * 131))
+            elif kind == "crash_zoom":      # dives into this shot, comes out of the next one
+                u["zoom"] += (1.7 if out else -0.42) * (w * ww if out else ww) * p
+                u["radial"] += 0.34 * ww * p
+            elif kind == "impact_frame":
+                if w > (0.45 if out else 0.6) and p > 0.1:
+                    u["ink"] = min(1.0, 0.55 + 0.6 * p)
+                    u["invert"] = 1.0 if out else 0.0
+                u["zoom"] += (0.10 if out else 0.30) * ww * p
+            elif kind == "shake_cut":
+                shake2 = 85 * w * p
+                shake += shake2
+                dx += shake2 * px * float(np.sin(t * 113))
+                dy += shake2 * px * float(np.cos(t * 149))
+                u["angle"] += 0.07 * w * p * float(np.sin(t * 83))
+                u["split"] += 12 * w * p
+            elif kind == "rgb_burst":
+                u["split"] += 110 * ww * p
+                u["zoom"] += 0.22 * ww * p
+                u["flash"] += 0.25 * ww * ww * p
+            elif kind == "slice":
+                u["slices"] = edge * 0.75 * ww * p
+                u["whip"] = 0.3 * w * p
+            elif kind == "stretch_snap":    # pulled wide out of one shot, snaps back tall in the next
+                s = 1 + 2.4 * w * ww * p
+                stretch = (s, 1.0) if out else (1.0, s)
+                whipdir = (1.0, 0.0) if out else (0.0, 1.0)
+                u["whip"] = 0.9 * w * p
+            elif kind == "step_zoom":       # three hard zoom steps into the cut, then a snap back
+                u["zoom"] += (0.24 * np.ceil(w * 3) if out else 0.35 * w * ww) * p
+                u["split"] += 16 * w * p
+        u["zoom"] = max(0.3, u["zoom"] + shake / 1080 * 2.2)
+        for name in ("split", "blur"):
+            u[name] *= px
+        if u["pixel"]:
+            u["pixel"] = 1.0 + (u["pixel"] - 1.0) * px
         u["flash"] = min(u["flash"], 0.85)
-        u["offset"] = (dx, dy)
-        u["whipdir"] = whipdir
+        u["offset"], u["whipdir"], u["stretch"], u["px"] = (dx, dy), whipdir, stretch, px
         u["time"] = float(t)
-        return {n: v if n in ("offset", "whipdir") else float(v) for n, v in u.items()}
+        return {n: v if isinstance(v, tuple) else float(v) for n, v in u.items()}
 
 class Previewer:
     """Renders short looping previews of one effect on a sample picture, using the real shader."""
@@ -482,9 +572,11 @@ class Previewer:
             fx["pushin"] = True
         seg = lambda s, e, kills: {"start": s, "end": e, "hit_in": 1.0, "hit_out": 1.0, "kills": kills}
         if kind == "transition":
-            plan = {"segments": [seg(0.0, 0.5, []), seg(0.5, 1.0, [])]}
-            times = [(0.5 - fx["trans_len"] - 0.05 + i / 60, 0 if 0.5 - fx["trans_len"] - 0.05 + i / 60 < 0.5 else 1)
-                     for i in range(int((2 * fx["trans_len"] + 0.1) * 60) + 1)]
+            cut = 1.0
+            plan = {"segments": [seg(0.0, cut, []), seg(cut, 2 * cut, [])]}
+            first = cut - fx["trans_len"] - 0.05
+            span = fx["trans_len"] * (1 + styles.SETTLE.get(ident, 1.0)) + 0.1
+            times = [(t, int(t >= cut)) for t in (first + i / 60 for i in range(int(span * 60) + 1))]
             fps = 15
         elif kind == "look" and ident == "grade":
             plan = {"segments": [seg(0.0, 1.0, [])]}
@@ -495,7 +587,7 @@ class Previewer:
             span = 1.2 if ident in ("pushin", "strobe", "mono") else 0.7
             times = [(0.0 + i / 40, 0) for i in range(int(span * 40) + 1)]
             fps = 10
-        fxs = Effects(plan, self.w, self.h, 1.0, fx)
+        fxs = Effects(plan, self.w, self.h, 1.0, fx, px=0.35)     # exaggerated: the picture is tiny
         out, shown = [], None
         for t, which in times:
             if kind == "look" and ident == "grade":
@@ -521,31 +613,39 @@ def _rife_windows(seg, fps, tmp, hw=False):
     return [Rife(seg["path"], a, b, fps, tmp, hw) for a, b in spans]
 
 def render(plan, music_path, out_path, cfg, progress=lambda f: None, log=lambda s: None,
-           cancel=lambda: False, scale=1.0):
+           cancel=lambda: False, scale=1.0, metadata=None):
+    sel = gpus.CURRENT = gpus.choose(cfg)
     w, h = (int(v * scale) // 2 * 2 for v in SIZES[cfg["ratio"]])
     k = cfg["intensity"] / 100.0
-    fx = styles.normalize(cfg.get("fx"))
+    fx = styles.effective(styles.normalize(cfg.get("fx")))
     segs = plan["segments"]
     paths = list(dict.fromkeys(s["path"] for s in segs))      # each file once, not once per shot
     with ThreadPoolExecutor(min(8, len(paths) or 1)) as ex:
         infos = dict(zip(paths, ex.map(probe, paths)))
-    tmp = Path(tempfile.mkdtemp(prefix="fragforge_"))
-    enc = gpu = writer = pool = None
+    tmp = Path(tempfile.mkdtemp(prefix="render_", dir=TEMP))
+    enc = gpu = writer = pool = errlog = None
     frames = queue.Queue(maxsize=16)
     ahead = {}
+    finished = False
     try:
         log("Mixing audio...")
         wav = tmp / "mix.wav"
         audio.mix(plan, music_path, cfg, wav, log)
+        gpus.set_windows_preference(sel)
         gpu = GPU(w, h)
-        enc_name, enc_args = encoder()
+        enc_name, enc_args = encoder(sel)
         log(f"Effects on: {gpu.name} | decoder: FFmpeg auto (GPU when supported) | encoder: {enc_name}")
+        if sel:
+            log(f"Graphics card chosen: {sel['name']}" +
+                ("" if sel["name"].split()[-1] in gpu.name else
+                 "  (encoding and frame generation use it; the effects drawing is on the card Windows gave "
+                 "FragForge - set that in Windows Settings > Display > Graphics)"))
         errlog = open(tmp / "enc.log", "wb")
         enc = popen([tool("ffmpeg"), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "nv12",
                      "-color_range", "tv", "-colorspace", "bt709",
                      "-s", f"{w}x{h}", "-r", str(FPS), "-i", "-", "-i", str(wav), *enc_args,
                      "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                     "-color_range", "tv", "-c:a", "aac", "-b:a", "256k", "-shortest", "-movflags", "+faststart",
+                     "-color_range", "tv", "-c:a", "aac", "-b:a", "256k", "-shortest", *meta_args(metadata),
                      str(out_path)], stdin=subprocess.PIPE, stderr=errlog)
         broken = []
 
@@ -575,11 +675,13 @@ def render(plan, music_path, out_path, cfg, progress=lambda f: None, log=lambda 
         done = 0
         began = time.time()
 
-
         def open_source(i):
             s, inf = segs[i], infos[segs[i]["path"]]
-            return Source(s["path"], s["anchors"][0][1], s["anchors"][-1][1], min(inf["fps"], 240.0),
-                          inf["w"] // 2 * 2, inf["h"] // 2 * 2, prefer_hw_decode(inf))
+            args = (s["path"], s["anchors"][0][1], max(a[1] for a in s["anchors"]), min(inf["fps"], 240.0),
+                    inf["w"] // 2 * 2, inf["h"] // 2 * 2, prefer_hw_decode(inf))
+            if s.get("rev"):
+                return RewindSource(*args, keep_from=s["rev"]["s_end"])
+            return Source(*args)
 
         def emit(keep):
             for raw in gpu.pop(keep):
@@ -631,6 +733,7 @@ def render(plan, music_path, out_path, cfg, progress=lambda f: None, log=lambda 
         if enc.wait() or broken:
             raise RuntimeError("Encoder failed: " + (tmp / "enc.log").read_text(errors="ignore")[-600:])
         log(f"Rendered {done} frames at {done / max(time.time() - began, 0.01):.0f} FPS")
+        finished = True
         progress(1.0)
     finally:
         if enc and enc.poll() is None:
@@ -645,4 +748,11 @@ def render(plan, music_path, out_path, cfg, progress=lambda f: None, log=lambda 
             pool.shutdown(wait=True, cancel_futures=True)
         if gpu:
             gpu.release()
+        if errlog:
+            errlog.close()     # Windows can't delete a file that is still open
         shutil.rmtree(tmp, ignore_errors=True)
+        if not finished:       # a cancelled or failed render must not leave half a video behind
+            try:
+                Path(out_path).unlink(missing_ok=True)
+            except OSError:
+                pass

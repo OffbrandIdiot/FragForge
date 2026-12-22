@@ -8,8 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 from .common import prefer_hw_decode, DATA, tool, popen, probe, read_audio, read_exact
+from . import killtype
 
-VERSION = 7
+VERSION = 8           # 8: each kill also carries its sound measurements (shots)
 SCAN_THREADS = 4
 FPS = 10               # the thresholds below are in frames at this rate
 W, H, TOP = 200, 180, 880       # area looked at, in a 1080p frame, centred horizontally
@@ -210,7 +211,8 @@ def scan(path, cfg, progress=lambda f: None, cancel=lambda: False):
         t = frames[n][0]
         png = str(thumbs / f"{i}.png")
         _thumbnail(path, info, t, png)
-        return {"t": round(_snap_to_shot(path, _refine(path, info, t), cfg["audio_track"]), 3), "png": png}
+        kt = round(_snap_to_shot(path, _refine(path, info, t), cfg["audio_track"]), 3)
+        return {"t": kt, "png": png, **killtype.measure(path, kt, cfg["audio_track"])}
 
     found = find_kills([f for _, f in frames])
     with ThreadPoolExecutor(max(1, min(SCAN_THREADS, len(found)))) as ex:

@@ -40,7 +40,15 @@ if not exist bin_cache\deep-filter.exe (
 
 echo [5/5] Packaging...
 _build\venv\Scripts\python.exe make_icon.py || goto :fail
-_build\venv\Scripts\pyinstaller.exe --noconfirm --clean --windowed --name FragForge --icon icon.ico --add-data "icon.ico;." --collect-all moderngl --collect-all glcontext --workpath _build\work app.py || goto :fail
+rem Built in _build first, then swapped in, so your settings, Edits and Demos in dist\FragForge survive.
+_build\venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --name FragForge --icon icon.ico --add-data "icon.ico;." --collect-all moderngl --collect-all glcontext --workpath _build\work --distpath _build\dist app.py || goto :fail
+if exist dist\FragForge\FragForge.exe del dist\FragForge\FragForge.exe
+if exist dist\FragForge\FragForge.exe (
+  echo FragForge is still open - close it and run this again.
+  goto :fail
+)
+for %%d in (_internal bin assets) do if exist dist\FragForge\%%d rmdir /s /q dist\FragForge\%%d
+xcopy /e /i /y _build\dist\FragForge dist\FragForge >nul || goto :fail
 xcopy /e /i /y bin_cache dist\FragForge\bin >nul || goto :fail
 xcopy /e /i /y assets dist\FragForge\assets >nul || goto :fail
 

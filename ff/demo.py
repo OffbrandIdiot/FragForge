@@ -1,31 +1,18 @@
-"""Demo mode: a built-in clip taken through the whole pipeline (scan, plan, render) so styles, the kill
-delay and different songs can be tried without touching your own footage."""
+"""Demo mode: your two example clips (a one tap and a spray) taken through the whole pipeline, to try
+effects, timing and songs quickly and to tune the kill-type detection to your recordings."""
 import re
 from pathlib import Path
 import numpy as np
-from .common import DATA, ROOT
-from . import audio, detect, music, plan, render
+from .common import DATA, DEMOS, ROOT
+from . import audio, detect, killtype, music, plan, render
 
-CLIP = ROOT / "assets" / "demo.mp4"      # 22 s of 1080p150 gameplay, 3 kills (a pair, then a lone one)
+CLIP = ROOT / "assets" / "demo.mp4"      # built-in gameplay, the picture behind the Advanced previews
 BEAT_VERSION = 1
 
-def available():
-    return CLIP.is_file()
-
-def demo_folder(output_dir=None, create=True):
-    """Where demo videos are saved: <output folder>\\Demos, else Videos\\FragForge Demos, else the app's
-    own data folder (Videos can be missing or redirected to a drive that isn't there, so each place is
-    really tried before it is used)."""
-    options = ([Path(output_dir) / "Demos"] if output_dir else []) + [
-        Path.home() / "Videos" / "FragForge Demos", DATA / "Demos"]
-    for p in options[:-1]:
-        try:
-            p.mkdir(parents=True, exist_ok=True)
-            return p
-        except OSError:
-            continue
-    options[-1].mkdir(parents=True, exist_ok=True)
-    return options[-1]
+def demo_folder():
+    """Demo videos are saved in the Demos folder next to the exe."""
+    DEMOS.mkdir(parents=True, exist_ok=True)
+    return DEMOS
 
 def demo_name(style, song_name, offset):
     from datetime import datetime
@@ -95,23 +82,39 @@ def test_beat():
     audio.write_wav(path, np.stack([mono, mono], axis=1))
     return str(path)
 
-def run(cfg, song, out, start=0.0, repeat=1, progress=lambda f: None, log=lambda s: None,
+def analyze(paths, cfg, progress=lambda f: None, log=lambda s: None, cancel=lambda: False):
+    """Find the kill in each of your demo clips and work out what kind it is from the sound.
+    -> {"slots": [{"path", "kill", "type"}], "cal": limits or None}. The clips can be given in any order."""
+    cfg = dict(cfg, audio_track=cfg.get("audio_track", 1))
+    found = []
+    for n, path in enumerate(paths):
+        log(f"Looking for the kill in {Path(path).name}...")
+        kills = detect.scan(str(path), cfg, lambda f, n=n: progress((n + f) / len(paths)), cancel)
+        if not kills:
+            raise ValueError(f"No kill found in {Path(path).name}. Your team icon must be visible at the "
+                             "bottom middle of the recording.")
+        found.append(kills[-1])           # a demo clip ends with its kill
+    ids = killtype.assign(found)
+    cal = killtype.calibrate(found, ids) if len(found) == 2 else None
+    slots = [{"path": str(p), "kill": k, "type": t} for p, k, t in zip(paths, found, ids)]
+    for sl in slots:
+        log(f"  {Path(sl['path']).name}: {killtype.NAMES[sl['type']]} "
+            f"({sl['kill'].get('shots', 0)} shots)")
+    return {"slots": slots, "cal": cal}
+
+def run(cfg, song, out, slots, start=0.0, scale=1.0, progress=lambda f: None, log=lambda s: None,
         cancel=lambda: False):
-    """Scan the built-in clip, plan it onto the song and render. -> {"out", "length", "kills"}"""
-    if not available():
-        raise FileNotFoundError("The built-in demo clip is missing (assets/demo.mp4). Run build.bat again.")
-    cfg = dict(cfg, audio_track=1)           # the demo clip has a single audio track
-    log("Scanning the built-in clip for kills...")
-    kills = detect.scan(str(CLIP), cfg, lambda f: progress(0.1 * f), cancel)
-    if not kills:
-        raise ValueError("No kills found in the demo clip.")
-    log(f"  {len(kills)} kills found")
-    moms = [m for _ in range(max(1, repeat)) for m in detect.moments(str(CLIP), kills)]
+    """One short shot per clip (one tap, then spray), planned onto the song and rendered with
+    each kill's own effect settings. -> {"out", "length", "kills"}"""
+    order = {t: i for i, t in enumerate(killtype.IDS)}
+    slots = sorted(slots, key=lambda sl: order[sl["type"]])
+    moms = [{"path": sl["path"], "kills": [dict(sl["kill"], type=sl["type"])], "star": False, "on": True}
+            for sl in slots]
     log("Listening to the song...")
     mus = music.analyze(song)
     log(f"  {mus['bpm']:.0f} BPM, {len(mus['drops'])} drops found")
-    progress(0.15)
-    p = plan.build(moms, mus, "Chronological", start_time=float(start), fx=cfg.get("fx"))
+    progress(0.05)
+    p = plan.build(moms, mus, "Manual", start_time=float(start), fx=cfg.get("fx"))
     log(f"Rendering {p['length']:.1f} s ({len(p['segments'])} shots)...")
-    render.render(p, song, out, cfg, lambda f: progress(0.15 + 0.85 * f), log, cancel)
-    return {"out": out, "length": p["length"], "kills": len(kills) * max(1, repeat)}
+    render.render(p, song, out, cfg, lambda f: progress(0.05 + 0.95 * f), log, cancel, scale=scale)
+    return {"out": out, "length": p["length"], "kills": len(moms)}

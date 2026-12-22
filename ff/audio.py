@@ -1,8 +1,8 @@
 """Final soundtrack: music + game sound around each kill, optionally de-voiced."""
-import subprocess, tempfile, wave
+import tempfile, wave
 from pathlib import Path
 import numpy as np
-from .common import tool, run, read_audio
+from .common import tool, run, read_audio, TEMP
 
 SR = 48000
 
@@ -22,7 +22,7 @@ def remove_voice(a):
     if not exe or not len(a):
         return a
     out = a.copy()
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory(prefix="voice_", dir=TEMP) as d:
         d = Path(d)
         (d / "out").mkdir()
         for c in range(a.shape[1]):
@@ -57,7 +57,8 @@ def mix(plan, music_path, cfg, out_wav, log=lambda s: None):
                 first = g[0]
                 s0 = max(0.0, first["src"] - 0.5)
                 s1 = g[-1]["src"] + 0.8
-                p0 = max(0.0, s0 - pad)
+                rv = seg.get("rev") if g is groups[-1] else None
+                p0 = max(0.0, min(s0, rv["s_end"] if rv else s0) - pad)
                 a = read_audio(seg["path"], SR, 2, p0, s1 + pad - p0, cfg["audio_track"])
                 if not len(a):
                     continue
@@ -75,7 +76,9 @@ def mix(plan, music_path, cfg, out_wav, log=lambda s: None):
                     if at < 0:
                         piece, at = piece[-at:], 0
                     # stop with the shot so old gunfire doesn't bleed into the next kill
-                    stop = int((seg["end"] - plan["music_start"] + 0.12) * SR) - at
+                    # (a reverse edit stops at the turnaround; the rewind is added below)
+                    end_at = rv["turn_o"] + 0.03 if rv else seg["end"] + 0.12
+                    stop = int((end_at - plan["music_start"]) * SR) - at
                     piece = piece[:max(0, min(total - at, stop))]
                     f = min(int(0.04 * SR), len(piece) // 2)
                     if f:
@@ -85,6 +88,23 @@ def mix(plan, music_path, cfg, out_wav, log=lambda s: None):
                     game[at:at + len(piece)] += piece
                     kt = int((k["out"] - plan["music_start"]) * SR)
                     duck[max(0, kt - SR // 20):kt + SR // 4] = 0.65
+                if rv:
+                    # the rewind: the footage's own sound played backwards along the same speed curve as
+                    # the picture, so it speeds up and rises in pitch like a tape being wound back
+                    o0 = int((rv["r0"] - plan["music_start"]) * SR)
+                    n = int((rv["r1"] - rv["r0"]) * SR)
+                    if n > 0 and o0 >= 0:
+                        u = np.arange(n) / n
+                        pos = (rv["s_turn"] - (rv["s_turn"] - rv["s_end"]) * u ** rv["gamma"] - p0) * SR
+                        pos = np.clip(pos, 0, len(a) - 1)
+                        rew = np.stack([np.interp(pos, np.arange(len(a)), a[:, c]) for c in range(a.shape[1])], axis=1)
+                        rew = rew.astype(np.float32) * 0.8
+                        f = min(int(0.03 * SR), n // 2)
+                        rew[:f] *= np.linspace(0, 1, f, dtype=np.float32)[:, None]
+                        rew[-f:] *= np.linspace(1, 0, f, dtype=np.float32)[:, None]
+                        m = min(n, total - o0)
+                        if m > 0:
+                            game[o0:o0 + m] += rew[:m]
     k = np.ones(2400, np.float32) / 2400
     duck = np.convolve(duck, k, "same")
     duck[:1200] = 1
